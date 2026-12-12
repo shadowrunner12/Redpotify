@@ -98,4 +98,53 @@ export interface SearchResults {
   playlists: SpotifyPlaylist[];
 }
 
-export type NavTab = 'home' | 'search' | 'library' | 'playlist' | 'downloads' | 'settings';
+export type RepeatMode = 'off' | 'all' | 'one';
+
+export interface PlaybackState {
+  is_playing: boolean;
+  is_loading: boolean;
+  position_ms: number;
+  duration_ms: number;
+  volume: number;
+  finished: boolean;
+  source_label: string | null;
+}
+
+export interface QueueSnapshot {
+  tracks: SpotifyTrack[];
+  current_index: number | null;
+  shuffle: boolean;
+  repeat: RepeatMode;
+}
+
+export interface EqSettings {
+  enabled: boolean;
+  bass_db: number;
+  mid_db: number;
+  treble_db: number;
+}
+
+export interface AudioCandidate {
+  provider: string;
+  source_id: string;
+  title: string;
+  uploader: string;
+  duration_secs: number;
+  thumbnail_url: string | null;
+}
+
+export interface LyricLine {
+  time_ms: number;
+  text: string;
+}
+
+export interface LyricsData {
+  track_name: string;
+  artist_name: string;
+  synced: boolean;
+  lines: LyricLine[];
+  plain_lyrics: string | null;
+  source: string;
+}
+
+export type NavTab = 'home' | 'search' | 'library' | 'playlist' | 'lyrics' | 'downloads' | 'settings';

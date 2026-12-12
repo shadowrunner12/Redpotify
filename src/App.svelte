@@ -1,17 +1,37 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import Sidebar from './lib/components/Sidebar.svelte';
   import HomeView from './lib/components/HomeView.svelte';
   import SearchView from './lib/components/SearchView.svelte';
   import PlaylistView from './lib/components/PlaylistView.svelte';
+  import LyricsView from './lib/components/LyricsView.svelte';
   import DownloadsView from './lib/components/DownloadsView.svelte';
   import SettingsView from './lib/components/SettingsView.svelte';
   import PlayerBar from './lib/components/PlayerBar.svelte';
+  import QueueDrawer from './lib/components/QueueDrawer.svelte';
+  import AltMatchModal from './lib/components/AltMatchModal.svelte';
+  import EqModal from './lib/components/EqModal.svelte';
   import SpotifyLoginModal from './lib/components/SpotifyLoginModal.svelte';
   import {
+    audioSelectAlternative,
+    eqGet,
+    eqSet,
     getAppInfo,
     getCacheStats,
     getSettings,
+    lyricsGet,
+    playerGetState,
+    playerNext,
+    playerPlayTrack,
+    playerPrev,
+    playerSeek,
+    playerSetVolume,
+    playerTogglePlay,
+    queueCycleRepeat,
+    queueGet,
+    queueJump,
+    queueRemove,
+    queueSetShuffle,
     spotifyAuthStatus,
     spotifyGetHome,
     spotifyGetLikedSongs,
@@ -23,10 +43,15 @@
   import type {
     AppInfo,
     AppSettings,
+    AudioCandidate,
     CacheStats,
+    EqSettings,
     HomeCard,
     HomeSection,
+    LyricsData,
     NavTab,
+    PlaybackState,
+    QueueSnapshot,
     SpotifyAuthStatus,
     SpotifyPlaylist,
     SpotifyTrack,
@@ -51,9 +76,98 @@
   let tracksError = $state('');
 
   let currentTrack: SpotifyTrack | null = $state(null);
+  let playback: PlaybackState = $state({
+    is_playing: false,
+    is_loading: false,
+    position_ms: 0,
+    duration_ms: 0,
+    volume: 0.8,
+    finished: false,
+    source_label: null,
+  });
+  let playbackError = $state('');
+
+  let queue: QueueSnapshot = $state({ tracks: [], current_index: null, shuffle: false, repeat: 'off' });
+  let queueOpen = $state(false);
+  let eqOpen = $state(false);
+  let altMatchOpen = $state(false);
+  let eq: EqSettings = $state({ enabled: false, bass_db: 0, mid_db: 0, treble_db: 0 });
+
+  let lyrics: LyricsData | null = $state(null);
+  let lyricsLoading = $state(false);
+  let pollTimer: ReturnType<typeof setInterval> | null = null;
+  let advancing = false;
 
   async function refreshStats() {
     cacheStats = await getCacheStats();
+  }
+
+  async function loadLyricsFor(track: SpotifyTrack) {
+    lyricsLoading = true;
+    lyrics = null;
+    try {
+      lyrics = await lyricsGet(track);
+    } catch {
+      lyrics = null;
+    } finally {
+      lyricsLoading = false;
+    }
+  }
+
+  async function playTrack(track: SpotifyTrack, context?: SpotifyTrack[]) {
+    currentTrack = track;
+    playbackError = '';
+    playback = { ...playback, is_loading: true };
+    loadLyricsFor(track);
+    try {
+      playback = await playerPlayTrack(track, context);
+      queue = await queueGet();
+    } catch (err) {
+      playback = { ...playback, is_loading: false, is_playing: false };
+      playbackError = String(err);
+    }
+  }
+
+  async function handleNext() {
+    playbackError = '';
+    try {
+      const next = await playerNext();
+      queue = await queueGet();
+      if (next) {
+        currentTrack = next;
+        loadLyricsFor(next);
+      }
+      playback = await playerGetState();
+    } catch (err) {
+      playbackError = String(err);
+    }
+  }
+
+  async function handlePrev() {
+    playbackError = '';
+    try {
+      const prev = await playerPrev();
+      queue = await queueGet();
+      if (prev) {
+        currentTrack = prev;
+        loadLyricsFor(prev);
+      }
+      playback = await playerGetState();
+    } catch (err) {
+      playbackError = String(err);
+    }
+  }
+
+  async function handleSelectAlt(candidate: AudioCandidate) {
+    if (!currentTrack) return;
+    playbackError = '';
+    playback = { ...playback, is_loading: true };
+    try {
+      playback = await audioSelectAlternative(currentTrack, candidate);
+    } catch (err) {
+      playback = { ...playback, is_loading: false };
+      playbackError = String(err);
+    }
   }
 
   async function syncSpotifyHomeAndPlaylists() {
@@ -116,7 +230,7 @@
         cover_url: card.cover_url,
       });
     } else {
-      currentTrack = {
+      await playTrack({
         id: card.id,
         name: card.title,
         artists: [card.subtitle],
@@ -124,7 +238,7 @@
         duration_ms: 0,
         cover_url: card.cover_url,
         is_liked: false,
-      };
+      });
     }
   }
 
@@ -155,19 +269,35 @@
   }
 
   onMount(async () => {
-    const [s, info, stats, status] = await Promise.all([
+    const [s, info, stats, status, eqInit] = await Promise.all([
       getSettings(),
       getAppInfo(),
       getCacheStats(),
       spotifyAuthStatus(),
+      eqGet(),
     ]);
     settings = s;
     appInfo = info;
     cacheStats = stats;
     auth = status;
+    eq = eqInit;
     if (status.logged_in) {
       await syncSpotifyHomeAndPlaylists();
     }
+
+    pollTimer = setInterval(async () => {
+      const st = await playerGetState();
+      playback = st;
+      if (st.finished && !advancing) {
+        advancing = true;
+        await handleNext();
+        advancing = false;
+      }
+    }, 350);
+  });
+
+  onDestroy(() => {
+    if (pollTimer) clearInterval(pollTimer);
   });
 
   $effect(() => {
@@ -192,6 +322,13 @@
     />
 
     <main class="flex-1 bg-rp-base m-2 ml-0 rounded-lg overflow-y-auto p-6">
+      {#if playbackError}
+        <div class="mb-4 rounded-lg bg-red-950/60 border border-rp-red/60 px-4 py-2.5 text-xs text-red-200 flex items-center justify-between gap-2">
+          <span>{playbackError}</span>
+          <button type="button" onclick={() => (playbackError = '')} class="text-white font-bold">✕</button>
+        </div>
+      {/if}
+
       {#if activeTab === 'home'}
         <HomeView
           proxyMode={settings?.proxy.mode ?? 'system'}
@@ -207,7 +344,7 @@
       {:else if activeTab === 'search'}
         <SearchView
           {auth}
-          onPlayTrack={(t) => (currentTrack = t)}
+          onPlayTrack={(t) => playTrack(t)}
           onToggleLike={handleToggleLike}
           onOpenPlaylist={openPlaylist}
           onOpenLogin={() => (loginModalOpen = true)}
@@ -222,7 +359,7 @@
           loading={tracksLoading}
           error={tracksError}
           activeTrackId={currentTrack?.id ?? null}
-          onPlayTrack={(t) => (currentTrack = t)}
+          onPlayTrack={(t) => playTrack(t, activeTracks)}
           onToggleLike={handleToggleLike}
           onRefresh={openLikedSongs}
         />
@@ -235,9 +372,17 @@
           loading={tracksLoading}
           error={tracksError}
           activeTrackId={currentTrack?.id ?? null}
-          onPlayTrack={(t) => (currentTrack = t)}
+          onPlayTrack={(t) => playTrack(t, activeTracks)}
           onToggleLike={handleToggleLike}
           onRefresh={() => activePlaylist && openPlaylist(activePlaylist)}
+        />
+      {:else if activeTab === 'lyrics'}
+        <LyricsView
+          track={currentTrack}
+          {lyrics}
+          loading={lyricsLoading}
+          positionMs={playback.position_ms}
+          onSeek={(ms) => playerSeek(ms)}
         />
       {:else if activeTab === 'downloads'}
         <DownloadsView {cacheStats} />
@@ -251,9 +396,55 @@
         />
       {/if}
     </main>
+
+    <QueueDrawer
+      open={queueOpen}
+      {queue}
+      onClose={() => (queueOpen = false)}
+      onJump={async (idx) => {
+        const t = await queueJump(idx);
+        queue = await queueGet();
+        if (t) {
+          currentTrack = t;
+          loadLyricsFor(t);
+        }
+      }}
+      onRemove={async (idx) => {
+        queue = await queueRemove(idx);
+      }}
+    />
   </div>
 
-  <PlayerBar {currentTrack} onToggleLike={handleToggleLike} />
+  <PlayerBar
+    {currentTrack}
+    {playback}
+    shuffle={queue.shuffle}
+    repeat={queue.repeat}
+    lyricsOpen={activeTab === 'lyrics'}
+    {queueOpen}
+    onTogglePlay={async () => {
+      playback = await playerTogglePlay();
+    }}
+    onNext={handleNext}
+    onPrev={handlePrev}
+    onSeek={(ms) => playerSeek(ms)}
+    onVolume={(v) => {
+      playback = { ...playback, volume: v };
+      playerSetVolume(v);
+    }}
+    onToggleShuffle={async () => {
+      queue = await queueSetShuffle(!queue.shuffle);
+    }}
+    onCycleRepeat={async () => {
+      const nextRep = await queueCycleRepeat();
+      queue = { ...queue, repeat: nextRep };
+    }}
+    onToggleLike={handleToggleLike}
+    onToggleLyrics={() => (activeTab = activeTab === 'lyrics' ? 'home' : 'lyrics')}
+    onToggleQueue={() => (queueOpen = !queueOpen)}
+    onOpenEq={() => (eqOpen = true)}
+    onOpenAltMatch={() => (altMatchOpen = true)}
+  />
 
   <SpotifyLoginModal
     open={loginModalOpen}
@@ -261,6 +452,22 @@
     onLoggedIn={async (status) => {
       auth = status;
       await syncSpotifyHomeAndPlaylists();
+    }}
+  />
+
+  <AltMatchModal
+    open={altMatchOpen}
+    track={currentTrack}
+    onClose={() => (altMatchOpen = false)}
+    onSelect={handleSelectAlt}
+  />
+
+  <EqModal
+    open={eqOpen}
+    {eq}
+    onClose={() => (eqOpen = false)}
+    onChange={async (next) => {
+      eq = await eqSet(next);
     }}
   />
 </div>

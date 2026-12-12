@@ -9,6 +9,12 @@ import type {
   SpotifyAuthStatus,
   SpotifyPlaylist,
   SpotifyTrack,
+  PlaybackState,
+  QueueSnapshot,
+  RepeatMode,
+  EqSettings,
+  AudioCandidate,
+  LyricsData,
 } from './types';
 
 function isTauriRuntime(): boolean {
@@ -138,4 +144,111 @@ export function formatDuration(ms: number): string {
   const mins = Math.floor(totalSec / 60);
   const secs = totalSec % 60;
   return `${mins}:${secs.toString().padStart(2, '0')}`;
+}
+
+export async function playerPlayTrack(
+  track: SpotifyTrack,
+  contextTracks?: SpotifyTrack[],
+): Promise<PlaybackState> {
+  if (!isTauriRuntime()) {
+    return {
+      is_playing: true,
+      is_loading: false,
+      position_ms: 0,
+      duration_ms: track.duration_ms,
+      volume: 0.8,
+      finished: false,
+      source_label: 'preview',
+    };
+  }
+  return invoke<PlaybackState>('player_play_track', { track, contextTracks: contextTracks ?? null });
+}
+
+export async function playerTogglePlay(): Promise<PlaybackState> {
+  if (!isTauriRuntime()) {
+    return { is_playing: false, is_loading: false, position_ms: 0, duration_ms: 0, volume: 0.8, finished: false, source_label: null };
+  }
+  return invoke<PlaybackState>('player_toggle_play');
+}
+
+export async function playerNext(): Promise<SpotifyTrack | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<SpotifyTrack | null>('player_next');
+}
+
+export async function playerPrev(): Promise<SpotifyTrack | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<SpotifyTrack | null>('player_prev');
+}
+
+export async function playerSeek(positionMs: number): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>('player_seek', { positionMs });
+}
+
+export async function playerSetVolume(volume: number): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>('player_set_volume', { volume });
+}
+
+export async function playerGetState(): Promise<PlaybackState> {
+  if (!isTauriRuntime()) {
+    return { is_playing: false, is_loading: false, position_ms: 0, duration_ms: 0, volume: 0.8, finished: false, source_label: null };
+  }
+  return invoke<PlaybackState>('player_get_state');
+}
+
+export async function queueGet(): Promise<QueueSnapshot> {
+  if (!isTauriRuntime()) return { tracks: [], current_index: null, shuffle: false, repeat: 'off' };
+  return invoke<QueueSnapshot>('queue_get');
+}
+
+export async function queueRemove(index: number): Promise<QueueSnapshot> {
+  if (!isTauriRuntime()) return { tracks: [], current_index: null, shuffle: false, repeat: 'off' };
+  return invoke<QueueSnapshot>('queue_remove', { index });
+}
+
+export async function queueSetShuffle(enabled: boolean): Promise<QueueSnapshot> {
+  if (!isTauriRuntime()) return { tracks: [], current_index: null, shuffle: enabled, repeat: 'off' };
+  return invoke<QueueSnapshot>('queue_set_shuffle', { enabled });
+}
+
+export async function queueCycleRepeat(): Promise<RepeatMode> {
+  if (!isTauriRuntime()) return 'off';
+  return invoke<RepeatMode>('queue_cycle_repeat');
+}
+
+export async function queueJump(index: number): Promise<SpotifyTrack | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<SpotifyTrack | null>('queue_jump', { index });
+}
+
+export async function eqGet(): Promise<EqSettings> {
+  if (!isTauriRuntime()) return { enabled: false, bass_db: 0, mid_db: 0, treble_db: 0 };
+  return invoke<EqSettings>('eq_get');
+}
+
+export async function eqSet(eq: EqSettings): Promise<EqSettings> {
+  if (!isTauriRuntime()) return eq;
+  return invoke<EqSettings>('eq_set', { eq });
+}
+
+export async function audioSearchAlternatives(track: SpotifyTrack): Promise<AudioCandidate[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<AudioCandidate[]>('audio_search_alternatives', { track });
+}
+
+export async function audioSelectAlternative(
+  track: SpotifyTrack,
+  candidate: AudioCandidate,
+): Promise<PlaybackState> {
+  if (!isTauriRuntime()) {
+    return { is_playing: true, is_loading: false, position_ms: 0, duration_ms: track.duration_ms, volume: 0.8, finished: false, source_label: candidate.title };
+  }
+  return invoke<PlaybackState>('audio_select_alternative', { track, candidate });
+}
+
+export async function lyricsGet(track: SpotifyTrack): Promise<LyricsData | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<LyricsData | null>('lyrics_get', { track });
 }

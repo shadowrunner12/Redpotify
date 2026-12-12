@@ -1,6 +1,11 @@
+use crate::audio::eq::EqSettings;
+use crate::audio::player::PlaybackState;
+use crate::audio::queue::{QueueSnapshot, RepeatMode};
+use crate::audio::source::{resolve_audio_stream, search_candidates, AudioCandidate};
 use crate::config::{app_data_dir, AppSettings};
-use crate::db::CacheStats;
+use crate::db::{CacheStats, SavedTrackMatch};
 use crate::error::{AppError, AppResult};
+use crate::lyrics::{fetch_lrclib_lyrics, LyricsData};
 use crate::network::{build_http_client, test_connection, ProxyTarget, ProxyTestResult};
 use crate::spotify::auth::{exchange_sp_dc_for_token, is_token_expired};
 use crate::spotify::client::{
@@ -23,7 +28,9 @@ pub struct AppInfo {
     pub data_dir: String,
 }
 
-async fn ensure_valid_session(state: &AppState) -> AppResult<(reqwest::Client, SpotifySession, AppSettings)> {
+async fn ensure_valid_session(
+    state: &AppState,
+) -> AppResult<(reqwest::Client, SpotifySession, AppSettings)> {
     let settings = state.db.load_settings()?;
     let client = build_http_client(&settings.proxy, ProxyTarget::Spotify)?;
     let mut session = state
@@ -43,6 +50,77 @@ async fn ensure_valid_session(state: &AppState) -> AppResult<(reqwest::Client, S
 
     Ok((client, session, settings))
 }
+
+async fn stream_track_into_player(state: &AppState, track: &SpotifyTrack) -> AppResult<PlaybackState> {
+    state.player.set_loading(true);
+    let settings = state.db.load_settings()?;
+    let client = build_http_client(&settings.proxy, ProxyTarget::AudioSource)?;
+
+    // Check saved manual/auto match first
+    let (source_id, source_title) = if let Some(saved) = state.db.get_track_match(&track.id)? {
+        (saved.source_id, saved.title)
+    } else {
+        let candidates = search_candidates(&client, track).await.inspect_err(|_| {
+            state.player.set_loading(false);
+        })?;
+        let best = candidates.first().ok_or_else(|| {
+            state.player.set_loading(false);
+            AppError::Spotify("No matching audio track found.".to_string())
+        })?;
+        let _ = state.db.save_track_match(&SavedTrackMatch {
+            spotify_id: track.id.clone(),
+            provider: best.provider.clone(),
+            source_id: best.source_id.clone(),
+            title: best.title.clone(),
+            is_manual_override: false,
+        });
+        (best.source_id.clone(), best.title.clone())
+    };
+
+    let resolved = resolve_audio_stream(
+        &client,
+        &source_id,
+        &source_title,
+        &settings.audio_quality,
+        &settings.proxy,
+    )
+    .await
+    .inspect_err(|_| {
+        state.player.set_loading(false);
+    })?;
+
+    // Cache audio stream to local temp cache for instant seeking & smooth playback
+    let cache_dir = app_data_dir().join("stream_cache");
+    std::fs::create_dir_all(&cache_dir)?;
+    let ext = if resolved.mime_type.contains("mpeg") {
+        "mp3"
+    } else if resolved.mime_type.contains("webm") {
+        "webm"
+    } else {
+        "m4a"
+    };
+    let file_path = cache_dir.join(format!("{}_{}.{ext}", track.id, resolved.source_id));
+
+    if !file_path.exists() {
+        let bytes = client
+            .get(&resolved.url)
+            .send()
+            .await
+            .inspect_err(|_| state.player.set_loading(false))?
+            .bytes()
+            .await
+            .inspect_err(|_| state.player.set_loading(false))?;
+        std::fs::write(&file_path, &bytes)?;
+    }
+
+    let label = format!("{} · {}", resolved.provider, resolved.title);
+    state
+        .player
+        .load_file(file_path, track.duration_ms, label)?;
+    Ok(state.player.state())
+}
+
+// ---------- Settings & System Commands ----------
 
 #[tauri::command]
 pub fn get_settings(state: State<'_, AppState>) -> AppResult<AppSettings> {
@@ -82,10 +160,14 @@ pub fn get_cache_stats(state: State<'_, AppState>) -> AppResult<CacheStats> {
 
 #[tauri::command]
 pub fn clear_cache(state: State<'_, AppState>) -> AppResult<()> {
+    let cache_dir = app_data_dir().join("stream_cache");
+    if cache_dir.exists() {
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
     state.db.clear_metadata_cache()
 }
 
-// ---------- Phase 2: Spotify Auth & Sync Commands ----------
+// ---------- Spotify Auth & Metadata Commands ----------
 
 #[tauri::command]
 pub fn open_spotify_login_window(app: AppHandle) -> AppResult<()> {
@@ -93,8 +175,10 @@ pub fn open_spotify_login_window(app: AppHandle) -> AppResult<()> {
         let _ = win.set_focus();
         return Ok(());
     }
-    let url = Url::parse("https://accounts.spotify.com/en/login?continue=https%3A%2F%2Fopen.spotify.com%2F")
-        .map_err(|e| AppError::Config(e.to_string()))?;
+    let url = Url::parse(
+        "https://accounts.spotify.com/en/login?continue=https%3A%2F%2Fopen.spotify.com%2F",
+    )
+    .map_err(|e| AppError::Config(e.to_string()))?;
 
     WebviewWindowBuilder::new(&app, "spotify-login", WebviewUrl::External(url))
         .title("Sign in to Spotify — Redpotify")
@@ -214,4 +298,177 @@ pub async fn spotify_search(
     let results = search_catalog(&client, &session.access_token, &query).await?;
     let _ = state.db.cache_tracks(&results.tracks);
     Ok(results)
+}
+
+// ---------- Phase 3: Playback, Queue, EQ, Alternative Match & Lyrics ----------
+
+#[tauri::command]
+pub async fn player_play_track(
+    state: State<'_, AppState>,
+    track: SpotifyTrack,
+    context_tracks: Option<Vec<SpotifyTrack>>,
+) -> AppResult<PlaybackState> {
+    {
+        let mut q = state.queue.lock().expect("queue lock poisoned");
+        if let Some(list) = context_tracks {
+            let start = list.iter().position(|t| t.id == track.id).unwrap_or(0);
+            q.set_queue(list, start);
+        } else {
+            q.set_queue(vec![track.clone()], 0);
+        }
+    }
+    stream_track_into_player(&state, &track).await
+}
+
+#[tauri::command]
+pub fn player_toggle_play(state: State<'_, AppState>) -> AppResult<PlaybackState> {
+    let st = state.player.state();
+    if st.is_playing {
+        state.player.pause()?;
+    } else {
+        state.player.play()?;
+    }
+    Ok(state.player.state())
+}
+
+#[tauri::command]
+pub async fn player_next(state: State<'_, AppState>) -> AppResult<Option<SpotifyTrack>> {
+    let next = {
+        let mut q = state.queue.lock().expect("queue lock poisoned");
+        q.next_track()
+    };
+    if let Some(track) = next.clone() {
+        stream_track_into_player(&state, &track).await?;
+    } else {
+        state.player.stop()?;
+    }
+    Ok(next)
+}
+
+#[tauri::command]
+pub async fn player_prev(state: State<'_, AppState>) -> AppResult<Option<SpotifyTrack>> {
+    let prev = {
+        let mut q = state.queue.lock().expect("queue lock poisoned");
+        q.prev_track()
+    };
+    if let Some(track) = prev.clone() {
+        stream_track_into_player(&state, &track).await?;
+    }
+    Ok(prev)
+}
+
+#[tauri::command]
+pub fn player_seek(state: State<'_, AppState>, position_ms: u64) -> AppResult<()> {
+    state.player.seek_ms(position_ms)
+}
+
+#[tauri::command]
+pub fn player_set_volume(state: State<'_, AppState>, volume: f32) -> AppResult<()> {
+    state.player.set_volume(volume)
+}
+
+#[tauri::command]
+pub fn player_get_state(state: State<'_, AppState>) -> PlaybackState {
+    state.player.state()
+}
+
+#[tauri::command]
+pub fn queue_get(state: State<'_, AppState>) -> QueueSnapshot {
+    state.queue.lock().expect("queue lock poisoned").snapshot()
+}
+
+#[tauri::command]
+pub fn queue_add(state: State<'_, AppState>, track: SpotifyTrack) -> QueueSnapshot {
+    let mut q = state.queue.lock().expect("queue lock poisoned");
+    q.add_to_queue(track);
+    q.snapshot()
+}
+
+#[tauri::command]
+pub fn queue_remove(state: State<'_, AppState>, index: usize) -> QueueSnapshot {
+    let mut q = state.queue.lock().expect("queue lock poisoned");
+    q.remove_at(index);
+    q.snapshot()
+}
+
+#[tauri::command]
+pub fn queue_set_shuffle(state: State<'_, AppState>, enabled: bool) -> QueueSnapshot {
+    let mut q = state.queue.lock().expect("queue lock poisoned");
+    q.set_shuffle(enabled);
+    q.snapshot()
+}
+
+#[tauri::command]
+pub fn queue_cycle_repeat(state: State<'_, AppState>) -> RepeatMode {
+    let mut q = state.queue.lock().expect("queue lock poisoned");
+    q.cycle_repeat()
+}
+
+#[tauri::command]
+pub async fn queue_jump(state: State<'_, AppState>, index: usize) -> AppResult<Option<SpotifyTrack>> {
+    let track = {
+        let mut q = state.queue.lock().expect("queue lock poisoned");
+        q.jump_to_index(index)
+    };
+    if let Some(t) = track.clone() {
+        stream_track_into_player(&state, &t).await?;
+    }
+    Ok(track)
+}
+
+#[tauri::command]
+pub fn eq_get(state: State<'_, AppState>) -> EqSettings {
+    state.player.get_eq()
+}
+
+#[tauri::command]
+pub fn eq_set(state: State<'_, AppState>, eq: EqSettings) -> EqSettings {
+    state.player.set_eq(&eq);
+    state.player.get_eq()
+}
+
+#[tauri::command]
+pub async fn audio_search_alternatives(
+    state: State<'_, AppState>,
+    track: SpotifyTrack,
+) -> AppResult<Vec<AudioCandidate>> {
+    let settings = state.db.load_settings()?;
+    let client = build_http_client(&settings.proxy, ProxyTarget::AudioSource)?;
+    search_candidates(&client, &track).await
+}
+
+#[tauri::command]
+pub async fn audio_select_alternative(
+    state: State<'_, AppState>,
+    track: SpotifyTrack,
+    candidate: AudioCandidate,
+) -> AppResult<PlaybackState> {
+    state.db.save_track_match(&SavedTrackMatch {
+        spotify_id: track.id.clone(),
+        provider: candidate.provider,
+        source_id: candidate.source_id,
+        title: candidate.title,
+        is_manual_override: true,
+    })?;
+    stream_track_into_player(&state, &track).await
+}
+
+#[tauri::command]
+pub async fn lyrics_get(
+    state: State<'_, AppState>,
+    track: SpotifyTrack,
+) -> AppResult<Option<LyricsData>> {
+    if let Some(cached) = state.db.get_cached_lyrics(&track.id)? {
+        return Ok(Some(cached));
+    }
+    let settings = state.db.load_settings()?;
+    let client = build_http_client(&settings.proxy, ProxyTarget::AudioSource)?;
+    let artist = track.artists.first().map(String::as_str).unwrap_or("");
+    let fetched =
+        fetch_lrclib_lyrics(&client, &track.name, artist, &track.album_name, track.duration_ms)
+            .await?;
+    if let Some(ref data) = fetched {
+        let _ = state.db.save_cached_lyrics(&track.id, data);
+    }
+    Ok(fetched)
 }

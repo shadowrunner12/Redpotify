@@ -1,6 +1,6 @@
 [package]
 name = "redpotify"
-version = "0.2.0"
+version = "0.3.0"
 description = "Lightweight Spotify-style music player built with Rust and Tauri v2"
 authors = ["Redpotify"]
 edition = "2021"
@@ -25,6 +25,8 @@ chrono = { version = "0.4", features = ["serde"] }
 hmac = "0.12"
 sha1 = "0.10"
 urlencoding = "2"
+rodio = { version = "0.19", default-features = false, features = ["symphonia-all"] }
+rand = "0.8"
 
 [profile.release]
 panic = "abort"
