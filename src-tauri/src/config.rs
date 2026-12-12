@@ -70,6 +70,18 @@ impl ProxyConfig {
         };
         Some(format!("{scheme}://{auth}{}:{}", self.host.trim(), self.port))
     }
+
+    /// WebView2 proxy_url only accepts http:// or socks5:// (not socks5h://).
+    pub fn webview_proxy_url(&self) -> Option<String> {
+        if self.mode != ProxyMode::Manual || self.host.trim().is_empty() || self.port == 0 {
+            return None;
+        }
+        let scheme = match self.protocol {
+            ProxyProtocol::Http | ProxyProtocol::Https => "http",
+            ProxyProtocol::Socks5 => "socks5",
+        };
+        Some(format!("{scheme}://{}:{}", self.host.trim(), self.port))
+    }
 }
 
 /// Updatable Spotify internal Web Player & Pathfinder GraphQL parameters.
@@ -104,6 +116,8 @@ pub struct AppSettings {
     pub download_dir: String,
     pub gapless_playback: bool,
     pub normalize_volume: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
     #[serde(default)]
     pub spotify_endpoints: SpotifyEndpointConfig,
 }
@@ -126,9 +140,14 @@ impl Default for AppSettings {
             download_dir: default_downloads,
             gapless_playback: true,
             normalize_volume: true,
+            auto_check_updates: true,
             spotify_endpoints: SpotifyEndpointConfig::default(),
         }
     }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 pub fn app_data_dir() -> PathBuf {

@@ -16,6 +16,7 @@ import type {
   AudioCandidate,
   LyricsData,
   OfflineDownload,
+  UpdateInfo,
 } from './types';
 
 function isTauriRuntime(): boolean {
@@ -40,6 +41,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   download_dir: '',
   gapless_playback: true,
   normalize_volume: true,
+  auto_check_updates: true,
   spotify_endpoints: {
     totp_secret: '5507145853487499592248630329347',
     totp_version: 5,
@@ -290,4 +292,34 @@ export async function downloadsOpenFolder(): Promise<void> {
 export async function queueAdd(track: SpotifyTrack): Promise<QueueSnapshot> {
   if (!isTauriRuntime()) return { tracks: [track], current_index: 0, shuffle: false, repeat: 'off' };
   return invoke<QueueSnapshot>('queue_add', { track });
+}
+
+export async function closeSpotifyLoginWindow(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>('close_spotify_login_window');
+}
+
+export async function spotifyTryCaptureLoginCookie(): Promise<SpotifyAuthStatus | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<SpotifyAuthStatus | null>('spotify_try_capture_login_cookie');
+}
+
+export async function checkForUpdates(): Promise<UpdateInfo> {
+  if (!isTauriRuntime()) {
+    return {
+      current_version: '1.1.0',
+      latest_version: 'v1.1.0',
+      has_update: false,
+      release_notes: '',
+      download_url: null,
+      asset_name: null,
+      release_url: 'https://github.com/shadowrunner12/Redpotify/releases',
+    };
+  }
+  return invoke<UpdateInfo>('check_for_updates');
+}
+
+export async function installUpdate(downloadUrl: string, assetName: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>('install_update', { downloadUrl, assetName });
 }

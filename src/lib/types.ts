@@ -29,6 +29,7 @@ export interface AppSettings {
   download_dir: string;
   gapless_playback: boolean;
   normalize_volume: boolean;
+  auto_check_updates: boolean;
   spotify_endpoints: SpotifyEndpointConfig;
 }
 
@@ -158,6 +159,16 @@ export interface OfflineDownload {
   quality: string;
   size_bytes: number;
   downloaded_at: string;
+}
+
+export interface UpdateInfo {
+  current_version: string;
+  latest_version: string;
+  has_update: boolean;
+  release_notes: string;
+  download_url: string | null;
+  asset_name: string | null;
+  release_url: string;
 }
 
 export type NavTab = 'home' | 'search' | 'library' | 'playlist' | 'lyrics' | 'downloads' | 'settings';

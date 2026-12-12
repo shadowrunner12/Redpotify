@@ -1,7 +1,7 @@
 <script lang="ts">
-  import { CheckCircle2, AlertCircle, Save, Trash2, Wifi, Sliders } from 'lucide-svelte';
-  import type { AppInfo, AppSettings, CacheStats, ProxyTestResult } from '../types';
-  import { clearCache, saveSettings, testProxyConnection } from '../api';
+  import { CheckCircle2, AlertCircle, Save, Trash2, Wifi, Sliders, DownloadCloud, RefreshCw } from 'lucide-svelte';
+  import type { AppInfo, AppSettings, CacheStats, ProxyTestResult, UpdateInfo } from '../types';
+  import { checkForUpdates, clearCache, installUpdate, saveSettings, testProxyConnection } from '../api';
 
   interface Props {
     settings: AppSettings;
@@ -22,6 +22,7 @@
     download_dir: '',
     gapless_playback: true,
     normalize_volume: true,
+    auto_check_updates: true,
     spotify_endpoints: { totp_secret: '', totp_version: 5, pathfinder_home_hash: '', market: 'US' },
   });
   let saving = $state(false);
@@ -29,6 +30,10 @@
   let testing = $state(false);
   let testTarget = $state('https://open.spotify.com');
   let testResult: ProxyTestResult | null = $state(null);
+  let checkingUpdate = $state(false);
+  let installingUpdate = $state(false);
+  let updateInfo: UpdateInfo | null = $state(null);
+  let updateError = $state('');
 
   $effect(() => {
     draft = JSON.parse(JSON.stringify(settings));
@@ -65,6 +70,30 @@
       };
     } finally {
       testing = false;
+    }
+  }
+
+  async function handleCheckUpdate() {
+    checkingUpdate = true;
+    updateError = '';
+    try {
+      updateInfo = await checkForUpdates();
+    } catch (err) {
+      updateError = String(err);
+    } finally {
+      checkingUpdate = false;
+    }
+  }
+
+  async function handleInstallUpdate() {
+    if (!updateInfo?.download_url || !updateInfo?.asset_name) return;
+    installingUpdate = true;
+    updateError = '';
+    try {
+      await installUpdate(updateInfo.download_url, updateInfo.asset_name);
+    } catch (err) {
+      updateError = String(err);
+      installingUpdate = false;
     }
   }
 
@@ -326,6 +355,62 @@
       <div class="rounded-lg bg-rp-base border border-rp-border px-3 py-2"><span class="text-rp-red font-mono">/</span> · Search</div>
       <div class="rounded-lg bg-rp-base border border-rp-border px-3 py-2"><span class="text-rp-red font-mono">Right-Click</span> · Track Menu</div>
     </div>
+  </section>
+
+  <!-- Software Updates -->
+  <section class="rounded-xl bg-rp-surface border border-rp-border p-5 space-y-4">
+    <div class="flex items-center justify-between gap-2">
+      <div class="flex items-center gap-2">
+        <DownloadCloud class="w-5 h-5 text-rp-red" />
+        <h2 class="text-base font-bold text-white">Software Updates</h2>
+      </div>
+      <button
+        type="button"
+        onclick={handleCheckUpdate}
+        disabled={checkingUpdate}
+        class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-rp-base hover:bg-rp-surfaceHover border border-rp-border text-xs font-semibold text-white"
+      >
+        <RefreshCw class="w-3.5 h-3.5 {checkingUpdate ? 'animate-spin' : ''}" />
+        {checkingUpdate ? 'Checking...' : 'Check for Updates'}
+      </button>
+    </div>
+
+    <label class="flex items-center justify-between cursor-pointer">
+      <div>
+        <div class="text-sm font-medium text-white">Auto-check for updates on startup</div>
+        <div class="text-xs text-rp-muted">Automatically notify you when a new Redpotify release is published on GitHub</div>
+      </div>
+      <input type="checkbox" bind:checked={draft.auto_check_updates} class="accent-rp-red w-4 h-4" />
+    </label>
+
+    {#if updateError}
+      <div class="rounded-lg bg-red-950/50 border border-rp-red/60 p-3 text-xs text-red-200">{updateError}</div>
+    {/if}
+
+    {#if updateInfo}
+      {#if updateInfo.has_update}
+        <div class="rounded-lg bg-rp-red/15 border border-rp-red/50 p-4 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <div class="text-sm font-bold text-white">New version available: {updateInfo.latest_version}</div>
+            <div class="text-xs text-rp-muted">Current version: v{updateInfo.current_version}</div>
+          </div>
+          {#if updateInfo.download_url && updateInfo.asset_name}
+            <button
+              type="button"
+              onclick={handleInstallUpdate}
+              disabled={installingUpdate}
+              class="px-4 py-2 rounded-full bg-rp-red hover:bg-rp-redHover disabled:opacity-60 text-xs font-semibold text-white"
+            >
+              {installingUpdate ? 'Downloading Installer...' : 'Download & Install Update'}
+            </button>
+          {/if}
+        </div>
+      {:else}
+        <div class="rounded-lg bg-emerald-950/40 border border-emerald-700/50 p-3 text-xs text-emerald-200">
+          You are on the latest version (v{updateInfo.current_version}).
+        </div>
+      {/if}
+    {/if}
   </section>
 
   <!-- Storage & App Info -->

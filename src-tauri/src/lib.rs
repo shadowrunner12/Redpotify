@@ -8,6 +8,7 @@ pub mod error;
 pub mod lyrics;
 pub mod network;
 pub mod spotify;
+pub mod updater;
 
 use crate::audio::player::AudioPlayer;
 use crate::audio::queue::PlaybackQueue;
@@ -89,6 +90,9 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            if window.label() != "main" {
+                return;
+            }
             if let WindowEvent::CloseRequested { api, .. } = event {
                 let minimize = window
                     .app_handle()
@@ -111,6 +115,8 @@ pub fn run() {
             commands::get_cache_stats,
             commands::clear_cache,
             commands::open_spotify_login_window,
+            commands::close_spotify_login_window,
+            commands::spotify_try_capture_login_cookie,
             commands::spotify_login_with_cookie,
             commands::spotify_auth_status,
             commands::spotify_logout,
@@ -142,6 +148,8 @@ pub fn run() {
             commands::downloads_list,
             commands::download_delete,
             commands::downloads_open_folder,
+            commands::check_for_updates,
+            commands::install_update,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Redpotify");

@@ -13,6 +13,7 @@ use crate::spotify::client::{
     fetch_home_feed, fetch_liked_songs, fetch_playlist_tracks, fetch_profile, fetch_user_playlists,
     search_catalog, toggle_like_track,
 };
+use crate::updater::{check_github_release, download_installer, UpdateInfo};
 use crate::spotify::models::{
     HomeSection, SearchResults, SpotifyAuthStatus, SpotifyPlaylist, SpotifySession, SpotifyTrack,
 };
@@ -183,23 +184,98 @@ pub fn clear_cache(state: State<'_, AppState>) -> AppResult<()> {
 // ---------- Spotify Auth & Metadata Commands ----------
 
 #[tauri::command]
-pub fn open_spotify_login_window(app: AppHandle) -> AppResult<()> {
+pub async fn open_spotify_login_window(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> AppResult<()> {
     if let Some(win) = app.get_webview_window("spotify-login") {
+        let _ = win.show();
         let _ = win.set_focus();
         return Ok(());
     }
+    let settings = state.db.load_settings()?;
     let url = Url::parse(
         "https://accounts.spotify.com/en/login?continue=https%3A%2F%2Fopen.spotify.com%2F",
     )
     .map_err(|e| AppError::Config(e.to_string()))?;
 
-    WebviewWindowBuilder::new(&app, "spotify-login", WebviewUrl::External(url))
+    let mut builder = WebviewWindowBuilder::new(&app, "spotify-login", WebviewUrl::External(url))
         .title("Sign in to Spotify — Redpotify")
-        .inner_size(520.0, 720.0)
-        .center()
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+        .inner_size(520.0, 740.0)
+        .center();
+
+    if let Some(proxy_str) = settings.proxy.webview_proxy_url() {
+        if let Ok(proxy_url) = Url::parse(&proxy_str) {
+            builder = builder.proxy_url(proxy_url);
+        }
+    }
+
+    builder
         .build()
         .map_err(|e| AppError::Config(format!("Failed to open Spotify login window: {e}")))?;
     Ok(())
+}
+
+#[tauri::command]
+pub fn close_spotify_login_window(app: AppHandle) -> AppResult<()> {
+    if let Some(win) = app.get_webview_window("spotify-login") {
+        let _ = win.close();
+    }
+    Ok(())
+}
+
+/// Automatically inspects WebView2 cookies (including HttpOnly sp_dc) on a blocking thread
+/// so users never have to open DevTools or copy cookies manually.
+#[tauri::command]
+pub async fn spotify_try_capture_login_cookie(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> AppResult<Option<SpotifyAuthStatus>> {
+    let Some(win) = app.get_webview_window("spotify-login") else {
+        return Ok(None);
+    };
+
+    let win_clone = win.clone();
+    let sp_dc_opt = tokio::task::spawn_blocking(move || {
+        for raw_url in ["https://open.spotify.com/", "https://accounts.spotify.com/"] {
+            if let Ok(u) = Url::parse(raw_url) {
+                if let Ok(cookies) = win_clone.cookies_for_url(u) {
+                    if let Some(c) = cookies.into_iter().find(|c| c.name() == "sp_dc") {
+                        let val = c.value().to_string();
+                        if val.len() >= 16 {
+                            return Some(val);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    })
+    .await
+    .map_err(|e| AppError::Config(format!("Cookie capture task error: {e}")))?;
+
+    let Some(sp_dc) = sp_dc_opt else {
+        return Ok(None);
+    };
+
+    let settings = state.db.load_settings()?;
+    let client = build_http_client(&settings.proxy, ProxyTarget::Spotify)?;
+    let mut session = exchange_sp_dc_for_token(&client, &sp_dc, &settings.spotify_endpoints).await?;
+    if let Ok((uid, name, avatar)) = fetch_profile(&client, &session.access_token).await {
+        session.user_id = uid;
+        session.display_name = name;
+        session.avatar_url = avatar;
+    }
+    state.db.save_spotify_session(&session)?;
+    let _ = win.close();
+
+    Ok(Some(SpotifyAuthStatus {
+        logged_in: true,
+        user_id: session.user_id,
+        display_name: session.display_name,
+        avatar_url: session.avatar_url,
+    }))
 }
 
 #[tauri::command]
@@ -595,5 +671,46 @@ pub fn downloads_open_folder(state: State<'_, AppState>) -> AppResult<()> {
     {
         let _ = std::process::Command::new("open").arg(&dir).spawn();
     }
+    Ok(())
+}
+
+
+// ---------- v1.1.0: Auto-Updater Commands ----------
+
+#[tauri::command]
+pub async fn check_for_updates(state: State<'_, AppState>) -> AppResult<UpdateInfo> {
+    let settings = state.db.load_settings()?;
+    let client = build_http_client(&settings.proxy, ProxyTarget::Spotify)?;
+    check_github_release(&client, env!("CARGO_PKG_VERSION")).await
+}
+
+#[tauri::command]
+pub async fn install_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    download_url: String,
+    asset_name: String,
+) -> AppResult<()> {
+    let settings = state.db.load_settings()?;
+    let client = build_http_client(&settings.proxy, ProxyTarget::Spotify)?;
+    let installer_path = download_installer(&client, &download_url, &asset_name).await?;
+
+    #[cfg(target_os = "windows")]
+    {
+        let lower = asset_name.to_lowercase();
+        if lower.ends_with(".msi") {
+            let _ = std::process::Command::new("msiexec")
+                .args(["/i", &installer_path.to_string_lossy(), "/passive"])
+                .spawn();
+        } else {
+            let _ = std::process::Command::new(&installer_path).spawn();
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = installer_path;
+    }
+
+    app.exit(0);
     Ok(())
 }

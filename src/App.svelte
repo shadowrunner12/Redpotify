@@ -15,6 +15,8 @@
   import TrackContextMenu from './lib/components/TrackContextMenu.svelte';
   import {
     audioSelectAlternative,
+    checkForUpdates,
+    installUpdate,
     downloadDelete,
     downloadsList,
     downloadTrack,
@@ -61,6 +63,7 @@
     SpotifyAuthStatus,
     SpotifyPlaylist,
     SpotifyTrack,
+    UpdateInfo,
   } from './lib/types';
 
   let activeTab: NavTab = $state('home');
@@ -101,6 +104,8 @@
   let ctxMenu: { track: SpotifyTrack; x: number; y: number } | null = $state(null);
   let toastMessage = $state('');
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
+  let availableUpdate: UpdateInfo | null = $state(null);
+  let updatingNow = $state(false);
   let eq: EqSettings = $state({ enabled: false, bass_db: 0, mid_db: 0, treble_db: 0 });
 
   let lyrics: LyricsData | null = $state(null);
@@ -358,6 +363,14 @@
 
     downloads = await downloadsList();
 
+    if (s.auto_check_updates) {
+      checkForUpdates()
+        .then((u) => {
+          if (u.has_update) availableUpdate = u;
+        })
+        .catch(() => {});
+    }
+
     // Windows 11 Hardware Media Keys (SMTC via WebView2 MediaSession)
     if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
       navigator.mediaSession.setActionHandler('play', async () => {
@@ -406,6 +419,8 @@
         advancing = false;
       }
     }, 350);
+
+    keydownCleanup = () => window.removeEventListener('keydown', onKeyDown);
   });
 
   $effect(() => {
@@ -422,7 +437,7 @@
 
   onDestroy(() => {
     if (pollTimer) clearInterval(pollTimer);
-    if (keydownCleanup) keydownCleanup();
+    (keydownCleanup as (() => void) | null)?.();
   });
 
   $effect(() => {
@@ -447,6 +462,37 @@
     />
 
     <main class="flex-1 bg-rp-base m-2 ml-0 rounded-lg overflow-y-auto p-6">
+      {#if availableUpdate?.has_update}
+        <div class="mb-4 rounded-xl bg-rp-red/20 border border-rp-red/60 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-white">
+          <div>
+            <span class="font-bold">Redpotify {availableUpdate.latest_version} is available!</span>
+            <span class="text-rp-muted ml-2">Click Update Now to download and install automatically.</span>
+          </div>
+          <div class="flex items-center gap-2">
+            {#if availableUpdate.download_url && availableUpdate.asset_name}
+              <button
+                type="button"
+                disabled={updatingNow}
+                onclick={async () => {
+                  if (!availableUpdate?.download_url || !availableUpdate?.asset_name) return;
+                  updatingNow = true;
+                  try {
+                    await installUpdate(availableUpdate.download_url, availableUpdate.asset_name);
+                  } catch (err) {
+                    playbackError = `Update failed: ${String(err)}`;
+                    updatingNow = false;
+                  }
+                }}
+                class="px-3.5 py-1.5 rounded-full bg-rp-red hover:bg-rp-redHover font-semibold text-white"
+              >
+                {updatingNow ? 'Downloading...' : 'Update Now'}
+              </button>
+            {/if}
+            <button type="button" onclick={() => (availableUpdate = null)} class="text-rp-muted hover:text-white px-1">✕</button>
+          </div>
+        </div>
+      {/if}
+
       {#if playbackError}
         <div class="mb-4 rounded-lg bg-red-950/60 border border-rp-red/60 px-4 py-2.5 text-xs text-red-200 flex items-center justify-between gap-2">
           <span>{playbackError}</span>
