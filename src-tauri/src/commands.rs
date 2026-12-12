@@ -4,6 +4,7 @@ use crate::audio::queue::{QueueSnapshot, RepeatMode};
 use crate::audio::source::{resolve_audio_stream, search_candidates, AudioCandidate};
 use crate::config::{app_data_dir, AppSettings};
 use crate::db::{CacheStats, SavedTrackMatch};
+use crate::downloads::{build_download_path, OfflineDownload};
 use crate::error::{AppError, AppResult};
 use crate::lyrics::{fetch_lrclib_lyrics, LyricsData};
 use crate::network::{build_http_client, test_connection, ProxyTarget, ProxyTestResult};
@@ -53,6 +54,17 @@ async fn ensure_valid_session(
 
 async fn stream_track_into_player(state: &AppState, track: &SpotifyTrack) -> AppResult<PlaybackState> {
     state.player.set_loading(true);
+
+    // Offline-first playback: play directly from disk with zero network traffic if downloaded
+    if let Ok(Some(dl)) = state.db.get_offline_download(&track.id) {
+        let local_path = std::path::PathBuf::from(&dl.file_path);
+        if local_path.exists() {
+            let label = format!("Offline · {}", dl.quality);
+            state.player.load_file(local_path, track.duration_ms, label)?;
+            return Ok(state.player.state());
+        }
+    }
+
     let settings = state.db.load_settings()?;
     let client = build_http_client(&settings.proxy, ProxyTarget::AudioSource)?;
 
@@ -471,4 +483,116 @@ pub async fn lyrics_get(
         let _ = state.db.save_cached_lyrics(&track.id, data);
     }
     Ok(fetched)
+}
+
+
+// ---------- Phase 4: Offline Downloads Manager ----------
+
+#[tauri::command]
+pub async fn download_track(
+    state: State<'_, AppState>,
+    track: SpotifyTrack,
+) -> AppResult<OfflineDownload> {
+    let settings = state.db.load_settings()?;
+    let client = build_http_client(&settings.proxy, ProxyTarget::AudioSource)?;
+
+    let (source_id, source_title) = if let Some(saved) = state.db.get_track_match(&track.id)? {
+        (saved.source_id, saved.title)
+    } else {
+        let candidates = search_candidates(&client, &track).await?;
+        let best = candidates
+            .first()
+            .ok_or_else(|| AppError::Spotify("No matching audio source found for download.".to_string()))?;
+        let _ = state.db.save_track_match(&SavedTrackMatch {
+            spotify_id: track.id.clone(),
+            provider: best.provider.clone(),
+            source_id: best.source_id.clone(),
+            title: best.title.clone(),
+            is_manual_override: false,
+        });
+        (best.source_id.clone(), best.title.clone())
+    };
+
+    let resolved = resolve_audio_stream(
+        &client,
+        &source_id,
+        &source_title,
+        &settings.audio_quality,
+        &settings.proxy,
+    )
+    .await?;
+
+    let download_dir = if settings.download_dir.trim().is_empty() {
+        app_data_dir().join("Downloads")
+    } else {
+        std::path::PathBuf::from(&settings.download_dir)
+    };
+    std::fs::create_dir_all(&download_dir)?;
+
+    let ext = if resolved.mime_type.contains("mpeg") {
+        "mp3"
+    } else {
+        "m4a"
+    };
+    let target_path = build_download_path(&download_dir, &track, ext);
+
+    let bytes = client.get(&resolved.url).send().await?.bytes().await?;
+    std::fs::write(&target_path, &bytes)?;
+
+    let record = OfflineDownload {
+        spotify_id: track.id.clone(),
+        title: track.name.clone(),
+        artists: track.artists.clone(),
+        album_name: track.album_name.clone(),
+        duration_ms: track.duration_ms,
+        cover_url: track.cover_url.clone(),
+        file_path: target_path.to_string_lossy().to_string(),
+        quality: format!("{:?}", settings.audio_quality).to_lowercase(),
+        size_bytes: bytes.len() as u64,
+        downloaded_at: chrono::Utc::now().to_rfc3339(),
+    };
+
+    state.db.save_offline_download(&record)?;
+    Ok(record)
+}
+
+#[tauri::command]
+pub fn downloads_list(state: State<'_, AppState>) -> AppResult<Vec<OfflineDownload>> {
+    state.db.list_offline_downloads()
+}
+
+#[tauri::command]
+pub fn download_delete(state: State<'_, AppState>, spotify_id: String) -> AppResult<()> {
+    if let Some(path) = state.db.delete_offline_download(&spotify_id)? {
+        let p = std::path::PathBuf::from(path);
+        if p.exists() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn downloads_open_folder(state: State<'_, AppState>) -> AppResult<()> {
+    let settings = state.db.load_settings()?;
+    let dir = if settings.download_dir.trim().is_empty() {
+        app_data_dir().join("Downloads")
+    } else {
+        std::path::PathBuf::from(&settings.download_dir)
+    };
+    std::fs::create_dir_all(&dir)?;
+
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(&dir).spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(&dir).spawn();
+    }
+    Ok(())
 }

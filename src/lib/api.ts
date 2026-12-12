@@ -15,6 +15,7 @@ import type {
   EqSettings,
   AudioCandidate,
   LyricsData,
+  OfflineDownload,
 } from './types';
 
 function isTauriRuntime(): boolean {
@@ -251,4 +252,37 @@ export async function audioSelectAlternative(
 export async function lyricsGet(track: SpotifyTrack): Promise<LyricsData | null> {
   if (!isTauriRuntime()) return null;
   return invoke<LyricsData | null>('lyrics_get', { track });
+}
+
+export async function downloadTrack(track: SpotifyTrack): Promise<OfflineDownload> {
+  if (!isTauriRuntime()) {
+    return {
+      spotify_id: track.id,
+      title: track.name,
+      artists: track.artists,
+      album_name: track.album_name,
+      duration_ms: track.duration_ms,
+      cover_url: track.cover_url,
+      file_path: 'preview://offline.m4a',
+      quality: 'high',
+      size_bytes: 3_500_000,
+      downloaded_at: new Date().toISOString(),
+    };
+  }
+  return invoke<OfflineDownload>('download_track', { track });
+}
+
+export async function downloadsList(): Promise<OfflineDownload[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<OfflineDownload[]>('downloads_list');
+}
+
+export async function downloadDelete(spotifyId: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>('download_delete', { spotifyId });
+}
+
+export async function downloadsOpenFolder(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>('downloads_open_folder');
 }

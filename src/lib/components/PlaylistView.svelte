@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Heart, Play, Clock, Music, RefreshCw } from 'lucide-svelte';
+  import { Heart, Play, Clock, Music, RefreshCw, Download, Check, Loader2 } from 'lucide-svelte';
   import { formatDuration } from '../api';
   import type { SpotifyTrack } from '../types';
 
@@ -9,11 +9,14 @@
     coverUrl: string | null;
     isLikedCollection?: boolean;
     tracks: SpotifyTrack[];
+    downloadedIds: Set<string>;
+    downloadingIds: Set<string>;
     loading: boolean;
     error: string;
     activeTrackId: string | null;
     onPlayTrack: (track: SpotifyTrack) => void;
     onToggleLike: (track: SpotifyTrack) => void;
+    onDownloadTrack: (track: SpotifyTrack) => void;
     onRefresh: () => void;
   }
 
@@ -23,17 +26,19 @@
     coverUrl,
     isLikedCollection = false,
     tracks,
+    downloadedIds,
+    downloadingIds,
     loading,
     error,
     activeTrackId,
     onPlayTrack,
     onToggleLike,
+    onDownloadTrack,
     onRefresh,
   }: Props = $props();
 </script>
 
 <div class="space-y-6 pb-8">
-  <!-- Header -->
   <div class="rounded-xl bg-gradient-to-b from-rp-red/35 to-rp-surface border border-rp-border p-6 flex flex-wrap items-end gap-5">
     {#if coverUrl}
       <img src={coverUrl} alt={title} class="w-36 h-36 rounded-lg object-cover shadow-2xl shrink-0" />
@@ -82,18 +87,18 @@
     </div>
   {:else}
     <div class="rounded-xl bg-rp-surface/60 border border-rp-border overflow-hidden">
-      <div class="grid grid-cols-[40px_1fr_1fr_52px_64px] gap-3 px-4 py-2.5 border-b border-rp-border text-xs font-semibold text-rp-muted uppercase tracking-wider">
+      <div class="grid grid-cols-[40px_1fr_1fr_84px_60px] gap-3 px-4 py-2.5 border-b border-rp-border text-xs font-semibold text-rp-muted uppercase tracking-wider">
         <span>#</span>
         <span>Title</span>
         <span class="hidden sm:block">Album</span>
-        <span class="text-center">Like</span>
+        <span class="text-center">Actions</span>
         <span class="flex justify-end"><Clock class="w-4 h-4" /></span>
       </div>
 
       <div class="divide-y divide-rp-border/40">
         {#each tracks as track, idx}
           <div
-            class="group grid grid-cols-[40px_1fr_1fr_52px_64px] gap-3 items-center px-4 py-2.5 hover:bg-rp-surfaceHover
+            class="group grid grid-cols-[40px_1fr_1fr_84px_60px] gap-3 items-center px-4 py-2.5 hover:bg-rp-surfaceHover
               {activeTrackId === track.id ? 'bg-rp-red/15' : ''}"
           >
             <button
@@ -123,7 +128,7 @@
 
             <div class="hidden sm:block text-xs text-rp-muted truncate">{track.album_name}</div>
 
-            <div class="flex justify-center">
+            <div class="flex items-center justify-center gap-1">
               <button
                 type="button"
                 onclick={() => onToggleLike(track)}
@@ -131,6 +136,22 @@
                 class="p-1.5 rounded-full hover:bg-rp-base"
               >
                 <Heart class="w-4 h-4 {track.is_liked ? 'text-rp-red fill-rp-red' : 'text-rp-muted hover:text-white'}" />
+              </button>
+
+              <button
+                type="button"
+                onclick={() => onDownloadTrack(track)}
+                disabled={downloadingIds.has(track.id)}
+                title={downloadedIds.has(track.id) ? 'Downloaded for Offline Playback' : 'Download for Offline'}
+                class="p-1.5 rounded-full hover:bg-rp-base"
+              >
+                {#if downloadingIds.has(track.id)}
+                  <Loader2 class="w-4 h-4 animate-spin text-rp-red" />
+                {:else if downloadedIds.has(track.id)}
+                  <Check class="w-4 h-4 text-emerald-400" />
+                {:else}
+                  <Download class="w-4 h-4 text-rp-muted hover:text-white" />
+                {/if}
               </button>
             </div>
 

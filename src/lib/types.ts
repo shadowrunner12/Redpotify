@@ -147,4 +147,17 @@ export interface LyricsData {
   source: string;
 }
 
+export interface OfflineDownload {
+  spotify_id: string;
+  title: string;
+  artists: string[];
+  album_name: string;
+  duration_ms: number;
+  cover_url: string | null;
+  file_path: string;
+  quality: string;
+  size_bytes: number;
+  downloaded_at: string;
+}
+
 export type NavTab = 'home' | 'search' | 'library' | 'playlist' | 'lyrics' | 'downloads' | 'settings';

@@ -14,6 +14,9 @@
   import SpotifyLoginModal from './lib/components/SpotifyLoginModal.svelte';
   import {
     audioSelectAlternative,
+    downloadDelete,
+    downloadsList,
+    downloadTrack,
     eqGet,
     eqSet,
     getAppInfo,
@@ -50,6 +53,7 @@
     HomeSection,
     LyricsData,
     NavTab,
+    OfflineDownload,
     PlaybackState,
     QueueSnapshot,
     SpotifyAuthStatus,
@@ -95,11 +99,53 @@
 
   let lyrics: LyricsData | null = $state(null);
   let lyricsLoading = $state(false);
+  let downloads: OfflineDownload[] = $state([]);
+  let downloadingIds: Set<string> = $state(new Set());
+  let downloadedIds = $derived(new Set(downloads.map((d) => d.spotify_id)));
   let pollTimer: ReturnType<typeof setInterval> | null = null;
   let advancing = false;
 
   async function refreshStats() {
-    cacheStats = await getCacheStats();
+    const [stats, dls] = await Promise.all([getCacheStats(), downloadsList()]);
+    cacheStats = stats;
+    downloads = dls;
+  }
+
+  async function handleDownloadTrack(track: SpotifyTrack) {
+    if (downloadingIds.has(track.id)) return;
+    downloadingIds = new Set([...downloadingIds, track.id]);
+    playbackError = '';
+    try {
+      await downloadTrack(track);
+      await refreshStats();
+    } catch (err) {
+      playbackError = `Download failed: ${String(err)}`;
+    } finally {
+      const next = new Set(downloadingIds);
+      next.delete(track.id);
+      downloadingIds = next;
+    }
+  }
+
+  async function handleDeleteOffline(spotifyId: string) {
+    await downloadDelete(spotifyId);
+    await refreshStats();
+  }
+
+  async function handlePlayOffline(dl: OfflineDownload) {
+    const context: SpotifyTrack[] = downloads.map((d) => ({
+      id: d.spotify_id,
+      name: d.title,
+      artists: d.artists,
+      album_name: d.album_name,
+      duration_ms: d.duration_ms,
+      cover_url: d.cover_url,
+      is_liked: false,
+    }));
+    const target = context.find((t) => t.id === dl.spotify_id);
+    if (target) {
+      await playTrack(target, context);
+    }
   }
 
   async function loadLyricsFor(track: SpotifyTrack) {
@@ -285,6 +331,47 @@
       await syncSpotifyHomeAndPlaylists();
     }
 
+    downloads = await downloadsList();
+
+    // Windows 11 Hardware Media Keys (SMTC via WebView2 MediaSession)
+    if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+      navigator.mediaSession.setActionHandler('play', async () => {
+        playback = await playerTogglePlay();
+      });
+      navigator.mediaSession.setActionHandler('pause', async () => {
+        playback = await playerTogglePlay();
+      });
+      navigator.mediaSession.setActionHandler('nexttrack', () => {
+        handleNext();
+      });
+      navigator.mediaSession.setActionHandler('previoustrack', () => {
+        handlePrev();
+      });
+    }
+
+    const onKeyDown = async (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (e.code === 'Space') {
+        e.preventDefault();
+        playback = await playerTogglePlay();
+      } else if (e.altKey && e.key === 'ArrowRight') {
+        e.preventDefault();
+        await handleNext();
+      } else if (e.altKey && e.key === 'ArrowLeft') {
+        e.preventDefault();
+        await handlePrev();
+      } else if (e.key.toLowerCase() === 'l') {
+        activeTab = activeTab === 'lyrics' ? 'home' : 'lyrics';
+      } else if (e.key.toLowerCase() === 'q') {
+        queueOpen = !queueOpen;
+      } else if (e.key === '/') {
+        e.preventDefault();
+        activeTab = 'search';
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+
     pollTimer = setInterval(async () => {
       const st = await playerGetState();
       playback = st;
@@ -294,6 +381,22 @@
         advancing = false;
       }
     }, 350);
+
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  });
+
+  $effect(() => {
+    if (typeof navigator !== 'undefined' && 'mediaSession' in navigator && currentTrack) {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: currentTrack.name,
+        artist: currentTrack.artists.join(', '),
+        album: currentTrack.album_name,
+        artwork: currentTrack.cover_url ? [{ src: currentTrack.cover_url }] : [],
+      });
+      navigator.mediaSession.playbackState = playback.is_playing ? 'playing' : 'paused';
+    }
   });
 
   onDestroy(() => {
@@ -356,11 +459,14 @@
           coverUrl={null}
           isLikedCollection={true}
           tracks={activeTracks}
+          {downloadedIds}
+          {downloadingIds}
           loading={tracksLoading}
           error={tracksError}
           activeTrackId={currentTrack?.id ?? null}
           onPlayTrack={(t) => playTrack(t, activeTracks)}
           onToggleLike={handleToggleLike}
+          onDownloadTrack={handleDownloadTrack}
           onRefresh={openLikedSongs}
         />
       {:else if activeTab === 'playlist' && activePlaylist}
@@ -369,11 +475,14 @@
           subtitle={activePlaylist.owner}
           coverUrl={activePlaylist.cover_url}
           tracks={activeTracks}
+          {downloadedIds}
+          {downloadingIds}
           loading={tracksLoading}
           error={tracksError}
           activeTrackId={currentTrack?.id ?? null}
           onPlayTrack={(t) => playTrack(t, activeTracks)}
           onToggleLike={handleToggleLike}
+          onDownloadTrack={handleDownloadTrack}
           onRefresh={() => activePlaylist && openPlaylist(activePlaylist)}
         />
       {:else if activeTab === 'lyrics'}
@@ -385,7 +494,13 @@
           onSeek={(ms) => playerSeek(ms)}
         />
       {:else if activeTab === 'downloads'}
-        <DownloadsView {cacheStats} />
+        <DownloadsView
+          {cacheStats}
+          {downloads}
+          activeTrackId={currentTrack?.id ?? null}
+          onPlayOffline={handlePlayOffline}
+          onDeleteOffline={handleDeleteOffline}
+        />
       {:else if activeTab === 'settings' && settings}
         <SettingsView
           {settings}

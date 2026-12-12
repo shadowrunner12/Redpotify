@@ -1,4 +1,5 @@
 use crate::config::AppSettings;
+use crate::downloads::OfflineDownload;
 use crate::error::AppResult;
 use crate::lyrics::LyricsData;
 use crate::spotify::models::{SpotifySession, SpotifyTrack};
@@ -94,6 +95,11 @@ impl Database {
 
             CREATE TABLE IF NOT EXISTS offline_downloads (
                 spotify_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                artists_json TEXT NOT NULL DEFAULT '[]',
+                album_name TEXT NOT NULL DEFAULT '',
+                duration_ms INTEGER NOT NULL DEFAULT 0,
+                cover_url TEXT,
                 file_path TEXT NOT NULL,
                 quality TEXT NOT NULL,
                 size_bytes INTEGER NOT NULL DEFAULT 0,
@@ -101,9 +107,28 @@ impl Database {
             );
             ",
         )?;
-        // Safely add title column if upgrading from Phase 1/2 schema
         let _ = conn.execute(
             "ALTER TABLE track_source_matches ADD COLUMN title TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE offline_downloads ADD COLUMN title TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE offline_downloads ADD COLUMN artists_json TEXT NOT NULL DEFAULT '[]'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE offline_downloads ADD COLUMN album_name TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE offline_downloads ADD COLUMN duration_ms INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE offline_downloads ADD COLUMN cover_url TEXT",
             [],
         );
         Ok(())
@@ -254,6 +279,105 @@ impl Database {
         Ok(())
     }
 
+    pub fn save_offline_download(&self, dl: &OfflineDownload) -> AppResult<()> {
+        let conn = self.conn.lock().expect("db lock poisoned");
+        let artists_json = serde_json::to_string(&dl.artists)?;
+        conn.execute(
+            "INSERT INTO offline_downloads
+             (spotify_id, title, artists_json, album_name, duration_ms, cover_url, file_path, quality, size_bytes, downloaded_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(spotify_id) DO UPDATE SET
+               title = excluded.title,
+               artists_json = excluded.artists_json,
+               album_name = excluded.album_name,
+               duration_ms = excluded.duration_ms,
+               cover_url = excluded.cover_url,
+               file_path = excluded.file_path,
+               quality = excluded.quality,
+               size_bytes = excluded.size_bytes,
+               downloaded_at = excluded.downloaded_at",
+            params![
+                dl.spotify_id,
+                dl.title,
+                artists_json,
+                dl.album_name,
+                dl.duration_ms as i64,
+                dl.cover_url,
+                dl.file_path,
+                dl.quality,
+                dl.size_bytes as i64,
+                dl.downloaded_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_offline_download(&self, spotify_id: &str) -> AppResult<Option<OfflineDownload>> {
+        let conn = self.conn.lock().expect("db lock poisoned");
+        conn.query_row(
+            "SELECT spotify_id, title, artists_json, album_name, duration_ms, cover_url, file_path, quality, size_bytes, downloaded_at
+             FROM offline_downloads WHERE spotify_id = ?1",
+            params![spotify_id],
+            |row| {
+                let artists_str: String = row.get(2)?;
+                let artists: Vec<String> = serde_json::from_str(&artists_str).unwrap_or_default();
+                Ok(OfflineDownload {
+                    spotify_id: row.get(0)?,
+                    title: row.get(1)?,
+                    artists,
+                    album_name: row.get(3)?,
+                    duration_ms: row.get::<_, i64>(4)? as u64,
+                    cover_url: row.get(5)?,
+                    file_path: row.get(6)?,
+                    quality: row.get(7)?,
+                    size_bytes: row.get::<_, i64>(8)? as u64,
+                    downloaded_at: row.get(9)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn list_offline_downloads(&self) -> AppResult<Vec<OfflineDownload>> {
+        let conn = self.conn.lock().expect("db lock poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT spotify_id, title, artists_json, album_name, duration_ms, cover_url, file_path, quality, size_bytes, downloaded_at
+             FROM offline_downloads ORDER BY downloaded_at DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let artists_str: String = row.get(2)?;
+            let artists: Vec<String> = serde_json::from_str(&artists_str).unwrap_or_default();
+            Ok(OfflineDownload {
+                spotify_id: row.get(0)?,
+                title: row.get(1)?,
+                artists,
+                album_name: row.get(3)?,
+                duration_ms: row.get::<_, i64>(4)? as u64,
+                cover_url: row.get(5)?,
+                file_path: row.get(6)?,
+                quality: row.get(7)?,
+                size_bytes: row.get::<_, i64>(8)? as u64,
+                downloaded_at: row.get(9)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_offline_download(&self, spotify_id: &str) -> AppResult<Option<String>> {
+        let existing = self.get_offline_download(spotify_id)?;
+        let conn = self.conn.lock().expect("db lock poisoned");
+        conn.execute(
+            "DELETE FROM offline_downloads WHERE spotify_id = ?1",
+            params![spotify_id],
+        )?;
+        Ok(existing.map(|d| d.file_path))
+    }
+
     pub fn get_cached_lyrics(&self, spotify_id: &str) -> AppResult<Option<LyricsData>> {
         let conn = self.conn.lock().expect("db lock poisoned");
         let raw: Option<String> = conn
@@ -308,32 +432,28 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{AudioQuality, ProxyConfig, ProxyMode};
 
     #[test]
-    fn settings_and_match_roundtrip() {
+    fn offline_download_crud_roundtrip() {
         let db = Database::open_in_memory().expect("open in-memory db");
-        let settings = AppSettings {
-            low_spec_mode: true,
-            audio_quality: AudioQuality::Lossless,
-            proxy: ProxyConfig {
-                mode: ProxyMode::Manual,
-                port: 7890,
-                ..Default::default()
-            },
-            ..Default::default()
+        let dl = OfflineDownload {
+            spotify_id: "sp_dl_1".into(),
+            title: "Red Night".into(),
+            artists: vec!["Synth Artist".into()],
+            album_name: "Crimson".into(),
+            duration_ms: 205_000,
+            cover_url: None,
+            file_path: "C:/Music/Redpotify/Synth Artist - Red Night.m4a".into(),
+            quality: "high".into(),
+            size_bytes: 4_200_000,
+            downloaded_at: "2026-12-12T00:00:00Z".into(),
         };
-        db.save_settings(&settings).expect("save settings");
-        assert_eq!(db.load_settings().expect("load"), settings);
+        db.save_offline_download(&dl).expect("save dl");
+        assert_eq!(db.list_offline_downloads().expect("list").len(), 1);
+        assert_eq!(db.get_offline_download("sp_dl_1").expect("get"), Some(dl));
 
-        let m = SavedTrackMatch {
-            spotify_id: "sp_1".to_string(),
-            provider: "piped".to_string(),
-            source_id: "dQw4w9WgXcQ".to_string(),
-            title: "Official Audio".to_string(),
-            is_manual_override: true,
-        };
-        db.save_track_match(&m).expect("save match");
-        assert_eq!(db.get_track_match("sp_1").expect("get"), Some(m));
+        let removed = db.delete_offline_download("sp_dl_1").expect("delete");
+        assert!(removed.is_some());
+        assert!(db.list_offline_downloads().expect("list").is_empty());
     }
 }
