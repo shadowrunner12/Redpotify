@@ -1,0 +1,27 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color-scheme: dark;
+  --rp-red: #E50914;
+  --rp-black: #000000;
+  --rp-base: #0B0B0D;
+  --rp-surface: #141418;
+  --rp-text: #FFFFFF;
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #2c2c34 transparent;
+}
+
+/* Low-spec mode strips transitions & animations for older laptops */
+.low-spec *,
+.low-spec *::before,
+.low-spec *::after {
+  animation-duration: 0.001ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.001ms !important;
+  scroll-behavior: auto !important;
+}

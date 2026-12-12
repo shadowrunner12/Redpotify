@@ -1,0 +1,292 @@
+<script lang="ts">
+  import { CheckCircle2, AlertCircle, Save, Trash2, Wifi } from 'lucide-svelte';
+  import type { AppInfo, AppSettings, CacheStats, ProxyTestResult } from '../types';
+  import { clearCache, saveSettings, testProxyConnection } from '../api';
+
+  interface Props {
+    settings: AppSettings;
+    appInfo: AppInfo | null;
+    cacheStats: CacheStats;
+    onSettingsUpdated: (updated: AppSettings) => void;
+    onCacheCleared: () => void;
+  }
+
+  let { settings, appInfo, cacheStats, onSettingsUpdated, onCacheCleared }: Props = $props();
+
+  let draft: AppSettings = $state(structuredClone(settings));
+  let saving = $state(false);
+  let saveMessage = $state('');
+  let testing = $state(false);
+  let testTarget = $state('https://open.spotify.com');
+  let testResult: ProxyTestResult | null = $state(null);
+
+  $effect(() => {
+    draft = structuredClone(settings);
+  });
+
+  async function handleSave() {
+    saving = true;
+    saveMessage = '';
+    try {
+      const updated = await saveSettings(draft);
+      onSettingsUpdated(updated);
+      saveMessage = 'Settings saved to local SQLite database.';
+    } catch (err) {
+      saveMessage = `Failed to save: ${String(err)}`;
+    } finally {
+      saving = false;
+    }
+  }
+
+  async function handleTestProxy() {
+    testing = true;
+    testResult = null;
+    try {
+      // Save first so backend tests the latest proxy config
+      const updated = await saveSettings(draft);
+      onSettingsUpdated(updated);
+      testResult = await testProxyConnection(testTarget);
+    } catch (err) {
+      testResult = {
+        ok: false,
+        target: testTarget,
+        status_code: null,
+        latency_ms: 0,
+        message: String(err),
+      };
+    } finally {
+      testing = false;
+    }
+  }
+
+  async function handleClearCache() {
+    await clearCache();
+    onCacheCleared();
+  }
+</script>
+
+<div class="max-w-3xl space-y-6 pb-10">
+  <div class="flex items-center justify-between">
+    <div>
+      <h1 class="text-2xl font-bold text-white">Settings</h1>
+      <p class="text-sm text-rp-muted mt-0.5">Network proxy, audio playback, and low-spec optimizations</p>
+    </div>
+    <button
+      type="button"
+      onclick={handleSave}
+      disabled={saving}
+      class="inline-flex items-center gap-2 px-4 py-2 rounded-full bg-rp-red hover:bg-rp-redHover disabled:opacity-60 text-sm font-semibold text-white"
+    >
+      <Save class="w-4 h-4" />
+      {saving ? 'Saving...' : 'Save Changes'}
+    </button>
+  </div>
+
+  {#if saveMessage}
+    <div class="rounded-lg bg-rp-surface border border-rp-red/40 px-4 py-2.5 text-xs text-white">
+      {saveMessage}
+    </div>
+  {/if}
+
+  <!-- Proxy Section -->
+  <section class="rounded-xl bg-rp-surface border border-rp-border p-5 space-y-4">
+    <div class="flex items-center gap-2">
+      <Wifi class="w-5 h-5 text-rp-red" />
+      <h2 class="text-base font-bold text-white">Network & Proxy</h2>
+    </div>
+
+    <div class="grid grid-cols-3 gap-2">
+      {#each [
+        { id: 'system', label: 'System Proxy' },
+        { id: 'manual', label: 'Manual Proxy' },
+        { id: 'none', label: 'Direct (No Proxy)' },
+      ] as opt}
+        <button
+          type="button"
+          onclick={() => (draft.proxy.mode = opt.id as AppSettings['proxy']['mode'])}
+          class="py-2 px-3 rounded-lg text-xs font-semibold border transition-colors
+            {draft.proxy.mode === opt.id
+              ? 'bg-rp-red border-rp-red text-white'
+              : 'bg-rp-base border-rp-border text-rp-muted hover:text-white'}"
+        >
+          {opt.label}
+        </button>
+      {/each}
+    </div>
+
+    {#if draft.proxy.mode === 'manual'}
+      <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
+        <label class="block space-y-1">
+          <span class="text-xs text-rp-muted">Protocol</span>
+          <select
+            bind:value={draft.proxy.protocol}
+            class="w-full bg-rp-base border border-rp-border rounded-lg px-3 py-2 text-sm text-white outline-none focus:border-rp-red"
+          >
+            <option value="socks5">SOCKS5 (V2Ray / Clash)</option>
+            <option value="http">HTTP</option>
+            <option value="https">HTTPS</option>
+          </select>
+        </label>
+
+        <label class="block space-y-1">
+          <span class="text-xs text-rp-muted">Host</span>
+          <input
+            type="text"
+            bind:value={draft.proxy.host}
+            placeholder="127.0.0.1"
+            class="w-full bg-rp-base border border-rp-border rounded-lg px-3 py-2 text-sm text-white outline-none focus:border-rp-red"
+          />
+        </label>
+
+        <label class="block space-y-1">
+          <span class="text-xs text-rp-muted">Port</span>
+          <input
+            type="number"
+            bind:value={draft.proxy.port}
+            min="1"
+            max="65535"
+            class="w-full bg-rp-base border border-rp-border rounded-lg px-3 py-2 text-sm text-white outline-none focus:border-rp-red"
+          />
+        </label>
+      </div>
+
+      <label class="flex items-center gap-2.5 pt-1 cursor-pointer">
+        <input type="checkbox" bind:checked={draft.proxy.split_proxy} class="accent-rp-red w-4 h-4" />
+        <span class="text-xs text-white">Enable Split Proxy (use a separate proxy URL for audio sources)</span>
+      </label>
+
+      {#if draft.proxy.split_proxy}
+        <label class="block space-y-1">
+          <span class="text-xs text-rp-muted">Audio Source Proxy URL (optional, leave empty for direct)</span>
+          <input
+            type="text"
+            value={draft.proxy.audio_proxy_url ?? ''}
+            oninput={(e) => (draft.proxy.audio_proxy_url = e.currentTarget.value.trim() || null)}
+            placeholder="socks5://127.0.0.1:10808"
+            class="w-full bg-rp-base border border-rp-border rounded-lg px-3 py-2 text-sm text-white outline-none focus:border-rp-red"
+          />
+        </label>
+      {/if}
+    {/if}
+
+    <!-- Live Connection Test -->
+    <div class="pt-2 border-t border-rp-border flex flex-wrap items-center gap-2">
+      <input
+        type="text"
+        bind:value={testTarget}
+        class="flex-1 min-w-[200px] bg-rp-base border border-rp-border rounded-lg px-3 py-2 text-xs text-white outline-none focus:border-rp-red"
+      />
+      <button
+        type="button"
+        onclick={handleTestProxy}
+        disabled={testing}
+        class="px-4 py-2 rounded-lg bg-rp-base hover:bg-rp-surfaceHover border border-rp-border text-xs font-semibold text-white disabled:opacity-50"
+      >
+        {testing ? 'Testing...' : 'Test Connection'}
+      </button>
+    </div>
+
+    {#if testResult}
+      <div
+        class="rounded-lg p-3 border text-xs flex items-start gap-2.5
+          {testResult.ok ? 'bg-emerald-950/40 border-emerald-700/50 text-emerald-200' : 'bg-red-950/50 border-rp-red/60 text-red-200'}"
+      >
+        {#if testResult.ok}
+          <CheckCircle2 class="w-4 h-4 shrink-0 mt-0.5 text-emerald-400" />
+        {:else}
+          <AlertCircle class="w-4 h-4 shrink-0 mt-0.5 text-rp-red" />
+        {/if}
+        <div>
+          <div class="font-semibold">
+            {testResult.ok ? `Connected (${testResult.status_code}) in ${testResult.latency_ms} ms` : 'Connection Failed'}
+          </div>
+          <div class="opacity-90 mt-0.5">{testResult.message}</div>
+        </div>
+      </div>
+    {/if}
+  </section>
+
+  <!-- Performance & Playback -->
+  <section class="rounded-xl bg-rp-surface border border-rp-border p-5 space-y-4">
+    <h2 class="text-base font-bold text-white">Playback & Old-Laptop Performance</h2>
+
+    <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+      <label class="block space-y-1">
+        <span class="text-xs text-rp-muted">Preferred Audio Quality</span>
+        <select
+          bind:value={draft.audio_quality}
+          class="w-full bg-rp-base border border-rp-border rounded-lg px-3 py-2 text-sm text-white outline-none focus:border-rp-red"
+        >
+          <option value="low">Low (96 kbps · Data Saver)</option>
+          <option value="medium">Medium (160 kbps)</option>
+          <option value="high">High (256–320 kbps)</option>
+          <option value="lossless">Lossless (FLAC if available)</option>
+        </select>
+      </label>
+
+      <label class="block space-y-1">
+        <span class="text-xs text-rp-muted">Cache Limit (MB)</span>
+        <input
+          type="number"
+          bind:value={draft.cache_limit_mb}
+          min="64"
+          max="10240"
+          class="w-full bg-rp-base border border-rp-border rounded-lg px-3 py-2 text-sm text-white outline-none focus:border-rp-red"
+        />
+      </label>
+    </div>
+
+    <div class="space-y-2.5 pt-1">
+      <label class="flex items-center justify-between cursor-pointer">
+        <div>
+          <div class="text-sm font-medium text-white">Low-Spec Mode</div>
+          <div class="text-xs text-rp-muted">Disables UI animations & reduces GPU/RAM usage on older laptops</div>
+        </div>
+        <input type="checkbox" bind:checked={draft.low_spec_mode} class="accent-rp-red w-4 h-4" />
+      </label>
+
+      <label class="flex items-center justify-between cursor-pointer">
+        <div>
+          <div class="text-sm font-medium text-white">Gapless Playback</div>
+          <div class="text-xs text-rp-muted">Pre-buffer next track for seamless transitions</div>
+        </div>
+        <input type="checkbox" bind:checked={draft.gapless_playback} class="accent-rp-red w-4 h-4" />
+      </label>
+
+      <label class="flex items-center justify-between cursor-pointer">
+        <div>
+          <div class="text-sm font-medium text-white">Normalize Volume</div>
+          <div class="text-xs text-rp-muted">Balance loudness across different audio sources</div>
+        </div>
+        <input type="checkbox" bind:checked={draft.normalize_volume} class="accent-rp-red w-4 h-4" />
+      </label>
+
+      <label class="flex items-center justify-between cursor-pointer">
+        <div>
+          <div class="text-sm font-medium text-white">Minimize to System Tray</div>
+          <div class="text-xs text-rp-muted">Keep playing audio with minimal memory in background</div>
+        </div>
+        <input type="checkbox" bind:checked={draft.minimize_to_tray} class="accent-rp-red w-4 h-4" />
+      </label>
+    </div>
+  </section>
+
+  <!-- Storage & App Info -->
+  <section class="rounded-xl bg-rp-surface border border-rp-border p-5 flex flex-wrap items-center justify-between gap-4">
+    <div class="text-xs text-rp-muted space-y-1">
+      {#if appInfo}
+        <div class="text-sm font-semibold text-white">{appInfo.name} v{appInfo.version} ({appInfo.os}/{appInfo.arch})</div>
+        <div class="truncate max-w-md">Data Dir: {appInfo.data_dir}</div>
+      {/if}
+      <div>Cached Tracks: {cacheStats.cached_tracks} · DB: {(cacheStats.db_size_bytes / 1024).toFixed(1)} KB</div>
+    </div>
+    <button
+      type="button"
+      onclick={handleClearCache}
+      class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-rp-base hover:bg-rp-surfaceHover border border-rp-border text-xs font-semibold text-white"
+    >
+      <Trash2 class="w-4 h-4 text-rp-red" />
+      Clear Metadata Cache
+    </button>
+  </section>
+</div>
