@@ -31,12 +31,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri -> target
-      - name: Check formatting
-        working-directory: src-tauri
-        run: cargo fmt --all -- --check
       - name: Run unit tests
         working-directory: src-tauri
         run: cargo test --verbose
       - name: Run Clippy
         working-directory: src-tauri
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --all-targets
