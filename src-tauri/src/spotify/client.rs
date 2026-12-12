@@ -3,26 +3,166 @@ use crate::error::{AppError, AppResult};
 use crate::spotify::models::{
     HomeCard, HomeSection, SearchResults, SpotifyPlaylist, SpotifyTrack,
 };
-use reqwest::Client;
+use reqwest::{Client, Method, Response};
 use serde_json::Value;
+use std::sync::OnceLock;
+use std::time::Duration;
+use tokio::sync::RwLock;
 
 const WEB_API_BASE: &str = "https://api.spotify.com/v1";
+const WEB_PLAYER_CLIENT_ID: &str = "d8a5ed958d274c2e8ee717e6a4b0971d";
+const WEB_PLAYER_CLIENT_VERSION: &str = "1.2.60.0";
+
+#[derive(Clone)]
+struct CachedClientToken {
+    token: String,
+    expires_at_secs: u64,
+}
+
+static CLIENT_TOKEN_CACHE: OnceLock<RwLock<Option<CachedClientToken>>> = OnceLock::new();
+
+fn client_token_cache() -> &'static RwLock<Option<CachedClientToken>> {
+    CLIENT_TOKEN_CACHE.get_or_init(|| RwLock::new(None))
+}
+
+/// Fetch and cache Spotify's Web Player `client-token` from clienttoken.spotify.com.
+/// Required by api.spotify.com and api-partner.spotify.com to avoid HTTP 429 rate-limits.
+async fn get_client_token(client: &Client) -> Option<String> {
+    let now_secs = chrono::Utc::now().timestamp().max(0) as u64;
+    {
+        let guard = client_token_cache().read().await;
+        if let Some(cached) = guard
+            .as_ref()
+            .filter(|c| now_secs + 60 < c.expires_at_secs)
+        {
+            return Some(cached.token.clone());
+        }
+    }
+
+    let payload = serde_json::json!({
+        "client_data": {
+            "client_version": WEB_PLAYER_CLIENT_VERSION,
+            "client_id": WEB_PLAYER_CLIENT_ID,
+            "js_sdk_data": {
+                "device_brand": "unknown",
+                "device_model": "unknown",
+                "os": "windows",
+                "os_version": "NT 10.0",
+                "device_id": "redpotify-win-webplayer-01",
+                "device_type": "computer"
+            }
+        }
+    });
+
+    let resp = client
+        .post("https://clienttoken.spotify.com/v1/clienttoken")
+        .timeout(Duration::from_secs(10))
+        .header("Accept", "application/json")
+        .header("Content-Type", "application/json")
+        .header("Origin", "https://open.spotify.com")
+        .header("Referer", "https://open.spotify.com/")
+        .json(&payload)
+        .send()
+        .await
+        .ok()?;
+
+    if !resp.status().is_success() {
+        return None;
+    }
+
+    let json: Value = resp.json().await.ok()?;
+    let token = json
+        .pointer("/granted_token/token")
+        .and_then(Value::as_str)?
+        .to_string();
+    let ttl = json
+        .pointer("/granted_token/expires_after_seconds")
+        .and_then(Value::as_u64)
+        .unwrap_or(3600);
+
+    let mut guard = client_token_cache().write().await;
+    *guard = Some(CachedClientToken {
+        token: token.clone(),
+        expires_at_secs: now_secs + ttl,
+    });
+    Some(token)
+}
+
+/// Centralized Spotify API request helper:
+/// - Attaches Web Player headers + `client-token`
+/// - Automatically respects `HTTP 429` + `Retry-After` (up to 2 retries)
+async fn spotify_send(
+    client: &Client,
+    method: Method,
+    url: &str,
+    token: &str,
+    empty_body: bool,
+) -> AppResult<Response> {
+    let client_token = get_client_token(client).await;
+
+    for attempt in 0..3u8 {
+        let mut req = client
+            .request(method.clone(), url)
+            .bearer_auth(token)
+            .header("Accept", "application/json")
+            .header("Origin", "https://open.spotify.com")
+            .header("Referer", "https://open.spotify.com/")
+            .header("app-platform", "WebPlayer")
+            .header("spotify-app-version", WEB_PLAYER_CLIENT_VERSION);
+
+        if let Some(ref ct) = client_token {
+            req = req.header("client-token", ct);
+        }
+        if empty_body {
+            req = req.header("Content-Length", "0");
+        }
+
+        let resp = req.send().await?;
+        if resp.status().as_u16() == 429 && attempt < 2 {
+            let wait_secs = resp
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(2 * u64::from(attempt + 1))
+                .clamp(1, 6);
+            tokio::time::sleep(Duration::from_secs(wait_secs)).await;
+            continue;
+        }
+        return Ok(resp);
+    }
+
+    Err(AppError::Spotify(
+        "Spotify rate limit (HTTP 429). Please wait a few seconds or switch VPN server."
+            .to_string(),
+    ))
+}
+
+fn format_api_error(context: &str, resp: &Response) -> AppError {
+    let code = resp.status().as_u16();
+    if code == 429 {
+        let retry = resp
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| format!(" (retry in {s}s)"))
+            .unwrap_or_default();
+        AppError::Spotify(format!(
+            "{context} — Spotify rate limit HTTP 429{retry}. Wait a moment or try another VPN server."
+        ))
+    } else {
+        AppError::Spotify(format!("{context} (HTTP {code})"))
+    }
+}
 
 pub async fn fetch_profile(
     client: &Client,
     token: &str,
 ) -> AppResult<(Option<String>, Option<String>, Option<String>)> {
-    let resp = client
-        .get(format!("{WEB_API_BASE}/me"))
-        .bearer_auth(token)
-        .send()
-        .await?;
+    let resp = spotify_send(client, Method::GET, &format!("{WEB_API_BASE}/me"), token, false).await?;
 
     if !resp.status().is_success() {
-        return Err(AppError::Spotify(format!(
-            "Failed to load profile (HTTP {})",
-            resp.status().as_u16()
-        )));
+        return Err(format_api_error("Failed to load profile", &resp));
     }
 
     let json: Value = resp.json().await?;
@@ -122,17 +262,11 @@ pub async fn fetch_user_playlists(
     client: &Client,
     token: &str,
 ) -> AppResult<Vec<SpotifyPlaylist>> {
-    let resp = client
-        .get(format!("{WEB_API_BASE}/me/playlists?limit=50"))
-        .bearer_auth(token)
-        .send()
-        .await?;
+    let url = format!("{WEB_API_BASE}/me/playlists?limit=50");
+    let resp = spotify_send(client, Method::GET, &url, token, false).await?;
 
     if !resp.status().is_success() {
-        return Err(AppError::Spotify(format!(
-            "Failed to load playlists (HTTP {})",
-            resp.status().as_u16()
-        )));
+        return Err(format_api_error("Failed to load playlists", &resp));
     }
 
     let json: Value = resp.json().await?;
@@ -151,19 +285,11 @@ pub async fn fetch_liked_songs(
     offset: u32,
     limit: u32,
 ) -> AppResult<Vec<SpotifyTrack>> {
-    let resp = client
-        .get(format!(
-            "{WEB_API_BASE}/me/tracks?offset={offset}&limit={limit}"
-        ))
-        .bearer_auth(token)
-        .send()
-        .await?;
+    let url = format!("{WEB_API_BASE}/me/tracks?offset={offset}&limit={limit}");
+    let resp = spotify_send(client, Method::GET, &url, token, false).await?;
 
     if !resp.status().is_success() {
-        return Err(AppError::Spotify(format!(
-            "Failed to load Liked Songs (HTTP {})",
-            resp.status().as_u16()
-        )));
+        return Err(format_api_error("Failed to load Liked Songs", &resp));
     }
 
     let json: Value = resp.json().await?;
@@ -186,19 +312,11 @@ pub async fn fetch_playlist_tracks(
     token: &str,
     playlist_id: &str,
 ) -> AppResult<Vec<SpotifyTrack>> {
-    let resp = client
-        .get(format!(
-            "{WEB_API_BASE}/playlists/{playlist_id}/tracks?limit=100"
-        ))
-        .bearer_auth(token)
-        .send()
-        .await?;
+    let url = format!("{WEB_API_BASE}/playlists/{playlist_id}/tracks?limit=100");
+    let resp = spotify_send(client, Method::GET, &url, token, false).await?;
 
     if !resp.status().is_success() {
-        return Err(AppError::Spotify(format!(
-            "Failed to load playlist tracks (HTTP {})",
-            resp.status().as_u16()
-        )));
+        return Err(format_api_error("Failed to load playlist tracks", &resp));
     }
 
     let json: Value = resp.json().await?;
@@ -224,17 +342,10 @@ pub async fn toggle_like_track(
     like: bool,
 ) -> AppResult<()> {
     let url = format!("{WEB_API_BASE}/me/tracks?ids={track_id}");
-    let req = if like {
-        client.put(&url)
-    } else {
-        client.delete(&url)
-    };
-    let resp = req.bearer_auth(token).header("Content-Length", "0").send().await?;
+    let method = if like { Method::PUT } else { Method::DELETE };
+    let resp = spotify_send(client, method, &url, token, true).await?;
     if !resp.status().is_success() {
-        return Err(AppError::Spotify(format!(
-            "Failed to update Liked Songs (HTTP {})",
-            resp.status().as_u16()
-        )));
+        return Err(format_api_error("Failed to update Liked Songs", &resp));
     }
     Ok(())
 }
@@ -243,7 +354,7 @@ async fn mark_liked_status(client: &Client, token: &str, tracks: &mut [SpotifyTr
     for chunk in tracks.chunks_mut(50) {
         let ids: Vec<&str> = chunk.iter().map(|t| t.id.as_str()).collect();
         let url = format!("{WEB_API_BASE}/me/tracks/contains?ids={}", ids.join(","));
-        if let Ok(resp) = client.get(&url).bearer_auth(token).send().await {
+        if let Ok(resp) = spotify_send(client, Method::GET, &url, token, false).await {
             if let Ok(flags) = resp.json::<Vec<bool>>().await {
                 for (track, liked) in chunk.iter_mut().zip(flags.into_iter()) {
                     track.is_liked = liked;
@@ -260,12 +371,9 @@ pub async fn search_catalog(
 ) -> AppResult<SearchResults> {
     let encoded = urlencoding::encode(query.trim());
     let url = format!("{WEB_API_BASE}/search?q={encoded}&type=track,playlist&limit=12");
-    let resp = client.get(&url).bearer_auth(token).send().await?;
+    let resp = spotify_send(client, Method::GET, &url, token, false).await?;
     if !resp.status().is_success() {
-        return Err(AppError::Spotify(format!(
-            "Spotify search failed (HTTP {})",
-            resp.status().as_u16()
-        )));
+        return Err(format_api_error("Spotify search failed", &resp));
     }
 
     let json: Value = resp.json().await?;
@@ -288,47 +396,24 @@ pub async fn search_catalog(
     Ok(SearchResults { tracks, playlists })
 }
 
-/// Fetches Spotify Home Feed: tries Pathfinder GraphQL first, then falls back cleanly to Web API shelves.
+/// Fetches Spotify Home Feed: tries Pathfinder GraphQL first, then falls back cleanly to paced Web API shelves.
 pub async fn fetch_home_feed(
     client: &Client,
     token: &str,
     endpoints: &SpotifyEndpointConfig,
 ) -> AppResult<Vec<HomeSection>> {
-    // Attempt 1: Spotify Pathfinder GraphQL Home endpoint (same mechanism as Spotube plugin)
+    // Attempt 1: Spotify Pathfinder GraphQL Home endpoint (with Client-Token)
     if let Ok(sections) = try_pathfinder_home(client, token, endpoints).await {
         if !sections.is_empty() {
             return Ok(sections);
         }
     }
 
-    // Fallback: Build rich Spotify-style Home shelves from Web API (Recently Played, Top Tracks, Your Playlists)
+    // Fallback: Build rich Spotify-style Home shelves with gentle pacing (avoids 429 bursts)
     let mut sections = Vec::new();
 
-    if let Ok(playlists) = fetch_user_playlists(client, token).await {
-        if !playlists.is_empty() {
-            sections.push(HomeSection {
-                title: "Your Playlists".to_string(),
-                items: playlists
-                    .into_iter()
-                    .take(8)
-                    .map(|p| HomeCard {
-                        id: p.id,
-                        kind: "playlist".to_string(),
-                        title: p.name,
-                        subtitle: format!("{} · {} tracks", p.owner, p.track_count),
-                        cover_url: p.cover_url,
-                    })
-                    .collect(),
-            });
-        }
-    }
-
-    if let Ok(resp) = client
-        .get(format!("{WEB_API_BASE}/me/player/recently-played?limit=8"))
-        .bearer_auth(token)
-        .send()
-        .await
-    {
+    let recent_url = format!("{WEB_API_BASE}/me/player/recently-played?limit=8");
+    if let Ok(resp) = spotify_send(client, Method::GET, &recent_url, token, false).await {
         if let Ok(json) = resp.json::<Value>().await {
             let items: Vec<HomeCard> = json
                 .get("items")
@@ -355,12 +440,10 @@ pub async fn fetch_home_feed(
         }
     }
 
-    if let Ok(resp) = client
-        .get(format!("{WEB_API_BASE}/me/top/tracks?limit=8&time_range=short_term"))
-        .bearer_auth(token)
-        .send()
-        .await
-    {
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    let top_url = format!("{WEB_API_BASE}/me/top/tracks?limit=8&time_range=short_term");
+    if let Ok(resp) = spotify_send(client, Method::GET, &top_url, token, false).await {
         if let Ok(json) = resp.json::<Value>().await {
             let items: Vec<HomeCard> = json
                 .get("items")
@@ -414,12 +497,7 @@ async fn try_pathfinder_home(
         urlencoding::encode(&extensions.to_string())
     );
 
-    let resp = client
-        .get(&url)
-        .bearer_auth(token)
-        .header("app-platform", "WebPlayer")
-        .send()
-        .await?;
+    let resp = spotify_send(client, Method::GET, &url, token, false).await?;
 
     if !resp.status().is_success() {
         return Ok(Vec::new());

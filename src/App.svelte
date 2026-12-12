@@ -251,11 +251,35 @@
     homeLoading = true;
     homeError = '';
     try {
-      const [sections, pls] = await Promise.all([spotifyGetHome(), spotifyGetPlaylists()]);
+      try {
+        playlists = await spotifyGetPlaylists();
+      } catch (err) {
+        homeError = String(err);
+      }
+
+      let sections: HomeSection[] = [];
+      try {
+        sections = await spotifyGetHome();
+      } catch (err) {
+        if (!homeError) homeError = String(err);
+      }
+
+      if (playlists.length > 0 && !sections.some((s) => s.title === 'Your Playlists')) {
+        sections = [
+          {
+            title: 'Your Playlists',
+            items: playlists.slice(0, 8).map((p) => ({
+              id: p.id,
+              kind: 'playlist',
+              title: p.name,
+              subtitle: `${p.owner} · ${p.track_count} tracks`,
+              cover_url: p.cover_url,
+            })),
+          },
+          ...sections,
+        ];
+      }
       homeSections = sections;
-      playlists = pls;
-    } catch (err) {
-      homeError = String(err);
     } finally {
       homeLoading = false;
     }
