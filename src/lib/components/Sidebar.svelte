@@ -9,12 +9,12 @@
 
   let { activeTab, onSelect }: Props = $props();
 
-  const navItems: { id: NavTab; label: string; icon: typeof Home }[] = [
-    { id: 'home', label: 'Home', icon: Home },
-    { id: 'search', label: 'Search', icon: Search },
-    { id: 'library', label: 'Your Library', icon: Library },
-    { id: 'downloads', label: 'Offline Downloads', icon: Download },
-    { id: 'settings', label: 'Settings & Proxy', icon: Settings },
+  const navItems: { id: NavTab; label: string }[] = [
+    { id: 'home', label: 'Home' },
+    { id: 'search', label: 'Search' },
+    { id: 'library', label: 'Your Library' },
+    { id: 'downloads', label: 'Offline Downloads' },
+    { id: 'settings', label: 'Settings & Proxy' },
   ];
 </script>
 
@@ -31,7 +31,6 @@
   <!-- Primary Navigation -->
   <nav class="bg-rp-base rounded-lg p-2 flex flex-col gap-1">
     {#each navItems as item}
-      {@const Icon = item.icon}
       <button
         type="button"
         onclick={() => onSelect(item.id)}
@@ -40,7 +39,17 @@
             ? 'bg-rp-red text-white'
             : 'text-rp-muted hover:text-white hover:bg-rp-surfaceHover'}"
       >
-        <Icon class="w-5 h-5 shrink-0" />
+        {#if item.id === 'home'}
+          <Home class="w-5 h-5 shrink-0" />
+        {:else if item.id === 'search'}
+          <Search class="w-5 h-5 shrink-0" />
+        {:else if item.id === 'library'}
+          <Library class="w-5 h-5 shrink-0" />
+        {:else if item.id === 'downloads'}
+          <Download class="w-5 h-5 shrink-0" />
+        {:else}
+          <Settings class="w-5 h-5 shrink-0" />
+        {/if}
         <span>{item.label}</span>
       </button>
     {/each}

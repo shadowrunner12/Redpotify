@@ -26,7 +26,7 @@ const DEFAULT_SETTINGS: AppSettings = {
 };
 
 export async function getSettings(): Promise<AppSettings> {
-  if (!isTauriRuntime()) return structuredClone(DEFAULT_SETTINGS);
+  if (!isTauriRuntime()) return JSON.parse(JSON.stringify(DEFAULT_SETTINGS));
   return invoke<AppSettings>('get_settings');
 }
 

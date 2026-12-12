@@ -9,7 +9,7 @@ pub struct ProxyTestResult {
     pub ok: bool,
     pub target: String,
     pub status_code: Option<u16>,
-    pub latency_ms: u128,
+    pub latency_ms: u64,
     pub message: String,
 }
 
@@ -62,7 +62,7 @@ pub async fn test_connection(cfg: &ProxyConfig, target_url: &str) -> ProxyTestRe
                 ok: false,
                 target: target_url.to_string(),
                 status_code: None,
-                latency_ms: start.elapsed().as_millis(),
+                latency_ms: start.elapsed().as_millis() as u64,
                 message: err.to_string(),
             };
         }
@@ -76,7 +76,7 @@ pub async fn test_connection(cfg: &ProxyConfig, target_url: &str) -> ProxyTestRe
                 ok,
                 target: target_url.to_string(),
                 status_code: Some(status),
-                latency_ms: start.elapsed().as_millis(),
+                latency_ms: start.elapsed().as_millis() as u64,
                 message: if ok {
                     format!("Reachable via {:?} proxy mode.", cfg.mode)
                 } else {
@@ -88,7 +88,7 @@ pub async fn test_connection(cfg: &ProxyConfig, target_url: &str) -> ProxyTestRe
             ok: false,
             target: target_url.to_string(),
             status_code: None,
-            latency_ms: start.elapsed().as_millis(),
+            latency_ms: start.elapsed().as_millis() as u64,
             message: err.to_string(),
         },
     }
@@ -101,8 +101,10 @@ mod tests {
     #[test]
     fn builds_client_for_all_proxy_modes() {
         for mode in [ProxyMode::None, ProxyMode::System, ProxyMode::Manual] {
-            let mut cfg = ProxyConfig::default();
-            cfg.mode = mode;
+            let cfg = ProxyConfig {
+                mode,
+                ..Default::default()
+            };
             assert!(build_http_client(&cfg, ProxyTarget::Spotify).is_ok());
             assert!(build_http_client(&cfg, ProxyTarget::AudioSource).is_ok());
         }

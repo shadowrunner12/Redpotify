@@ -13,7 +13,7 @@
 
   let { settings, appInfo, cacheStats, onSettingsUpdated, onCacheCleared }: Props = $props();
 
-  let draft: AppSettings = $state(structuredClone(settings));
+  let draft: AppSettings = $state(JSON.parse(JSON.stringify(settings)));
   let saving = $state(false);
   let saveMessage = $state('');
   let testing = $state(false);
@@ -21,7 +21,7 @@
   let testResult: ProxyTestResult | null = $state(null);
 
   $effect(() => {
-    draft = structuredClone(settings);
+    draft = JSON.parse(JSON.stringify(settings));
   });
 
   async function handleSave() {

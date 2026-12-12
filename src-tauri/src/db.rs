@@ -150,11 +150,16 @@ mod tests {
     #[test]
     fn settings_roundtrip_in_sqlite() {
         let db = Database::open_in_memory().expect("open in-memory db");
-        let mut settings = AppSettings::default();
-        settings.low_spec_mode = true;
-        settings.audio_quality = AudioQuality::Lossless;
-        settings.proxy.mode = ProxyMode::Manual;
-        settings.proxy.port = 7890;
+        let settings = AppSettings {
+            low_spec_mode: true,
+            audio_quality: AudioQuality::Lossless,
+            proxy: crate::config::ProxyConfig {
+                mode: ProxyMode::Manual,
+                port: 7890,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
 
         db.save_settings(&settings).expect("save settings");
         let loaded = db.load_settings().expect("load settings");
