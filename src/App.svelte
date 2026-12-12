@@ -381,10 +381,6 @@
         advancing = false;
       }
     }, 350);
-
-    return () => {
-      window.removeEventListener('keydown', onKeyDown);
-    };
   });
 
   $effect(() => {
