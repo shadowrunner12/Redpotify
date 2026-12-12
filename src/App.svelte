@@ -422,7 +422,7 @@
 
   onDestroy(() => {
     if (pollTimer) clearInterval(pollTimer);
-    if (keydownCleanup) keydownCleanup();
+    (keydownCleanup as (() => void) | null)?.();
   });
 
   $effect(() => {
