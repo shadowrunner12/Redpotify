@@ -406,8 +406,6 @@
         advancing = false;
       }
     }, 350);
-
-    keydownCleanup = () => window.removeEventListener('keydown', onKeyDown);
   });
 
   $effect(() => {
