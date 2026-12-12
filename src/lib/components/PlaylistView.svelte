@@ -17,6 +17,7 @@
     onPlayTrack: (track: SpotifyTrack) => void;
     onToggleLike: (track: SpotifyTrack) => void;
     onDownloadTrack: (track: SpotifyTrack) => void;
+    onContextMenu?: (track: SpotifyTrack, e: MouseEvent) => void;
     onRefresh: () => void;
   }
 
@@ -34,6 +35,7 @@
     onPlayTrack,
     onToggleLike,
     onDownloadTrack,
+    onContextMenu,
     onRefresh,
   }: Props = $props();
 </script>
@@ -97,7 +99,9 @@
 
       <div class="divide-y divide-rp-border/40">
         {#each tracks as track, idx}
+          <!-- svelte-ignore a11y_no_static_element_interactions -->
           <div
+            oncontextmenu={(e) => { if (onContextMenu) { e.preventDefault(); onContextMenu(track, e); } }}
             class="group grid grid-cols-[40px_1fr_1fr_84px_60px] gap-3 items-center px-4 py-2.5 hover:bg-rp-surfaceHover
               {activeTrackId === track.id ? 'bg-rp-red/15' : ''}"
           >

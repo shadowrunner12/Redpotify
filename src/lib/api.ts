@@ -286,3 +286,8 @@ export async function downloadsOpenFolder(): Promise<void> {
   if (!isTauriRuntime()) return;
   return invoke<void>('downloads_open_folder');
 }
+
+export async function queueAdd(track: SpotifyTrack): Promise<QueueSnapshot> {
+  if (!isTauriRuntime()) return { tracks: [track], current_index: 0, shuffle: false, repeat: 'off' };
+  return invoke<QueueSnapshot>('queue_add', { track });
+}

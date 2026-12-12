@@ -123,6 +123,7 @@ async fn stream_track_into_player(state: &AppState, track: &SpotifyTrack) -> App
             .await
             .inspect_err(|_| state.player.set_loading(false))?;
         std::fs::write(&file_path, &bytes)?;
+        let _ = crate::cache::enforce_dir_size_limit(&cache_dir, settings.cache_limit_mb);
     }
 
     let label = format!("{} · {}", resolved.provider, resolved.title);

@@ -13,7 +13,17 @@
 
   let { settings, appInfo, cacheStats, onSettingsUpdated, onCacheCleared }: Props = $props();
 
-  let draft: AppSettings = $state(JSON.parse(JSON.stringify(settings)));
+  let draft: AppSettings = $state({
+    proxy: { mode: 'system', protocol: 'socks5', host: '127.0.0.1', port: 10808, username: null, password: null, split_proxy: false, audio_proxy_url: null },
+    audio_quality: 'high',
+    low_spec_mode: false,
+    minimize_to_tray: true,
+    cache_limit_mb: 512,
+    download_dir: '',
+    gapless_playback: true,
+    normalize_volume: true,
+    spotify_endpoints: { totp_secret: '', totp_version: 5, pathfinder_home_hash: '', market: 'US' },
+  });
   let saving = $state(false);
   let saveMessage = $state('');
   let testing = $state(false);
@@ -293,6 +303,28 @@
         </div>
         <input type="checkbox" bind:checked={draft.normalize_volume} class="accent-rp-red w-4 h-4" />
       </label>
+    </div>
+  </section>
+
+  <!-- Download Directory & Shortcuts -->
+  <section class="rounded-xl bg-rp-surface border border-rp-border p-5 space-y-4">
+    <h2 class="text-base font-bold text-white">Downloads & Keyboard Shortcuts</h2>
+    <label class="block space-y-1">
+      <span class="text-xs text-rp-muted">Offline Download Directory</span>
+      <input
+        type="text"
+        bind:value={draft.download_dir}
+        placeholder="C:\Users\You\Music\Redpotify"
+        class="w-full bg-rp-base border border-rp-border rounded-lg px-3 py-2 text-xs font-mono text-white outline-none focus:border-rp-red"
+      />
+    </label>
+    <div class="grid grid-cols-2 sm:grid-cols-3 gap-2 text-xs pt-1">
+      <div class="rounded-lg bg-rp-base border border-rp-border px-3 py-2"><span class="text-rp-red font-mono">Space</span> · Play / Pause</div>
+      <div class="rounded-lg bg-rp-base border border-rp-border px-3 py-2"><span class="text-rp-red font-mono">Alt + ←/→</span> · Prev / Next</div>
+      <div class="rounded-lg bg-rp-base border border-rp-border px-3 py-2"><span class="text-rp-red font-mono">L</span> · Toggle Lyrics</div>
+      <div class="rounded-lg bg-rp-base border border-rp-border px-3 py-2"><span class="text-rp-red font-mono">Q</span> · Toggle Queue</div>
+      <div class="rounded-lg bg-rp-base border border-rp-border px-3 py-2"><span class="text-rp-red font-mono">/</span> · Search</div>
+      <div class="rounded-lg bg-rp-base border border-rp-border px-3 py-2"><span class="text-rp-red font-mono">Right-Click</span> · Track Menu</div>
     </div>
   </section>
 

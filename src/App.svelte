@@ -12,6 +12,7 @@
   import AltMatchModal from './lib/components/AltMatchModal.svelte';
   import EqModal from './lib/components/EqModal.svelte';
   import SpotifyLoginModal from './lib/components/SpotifyLoginModal.svelte';
+  import TrackContextMenu from './lib/components/TrackContextMenu.svelte';
   import {
     audioSelectAlternative,
     downloadDelete,
@@ -30,6 +31,7 @@
     playerSeek,
     playerSetVolume,
     playerTogglePlay,
+    queueAdd,
     queueCycleRepeat,
     queueGet,
     queueJump,
@@ -95,6 +97,10 @@
   let queueOpen = $state(false);
   let eqOpen = $state(false);
   let altMatchOpen = $state(false);
+  let altMatchTrack: SpotifyTrack | null = $state(null);
+  let ctxMenu: { track: SpotifyTrack; x: number; y: number } | null = $state(null);
+  let toastMessage = $state('');
+  let toastTimer: ReturnType<typeof setTimeout> | null = null;
   let eq: EqSettings = $state({ enabled: false, bass_db: 0, mid_db: 0, treble_db: 0 });
 
   let lyrics: LyricsData | null = $state(null);
@@ -103,7 +109,25 @@
   let downloadingIds: Set<string> = $state(new Set());
   let downloadedIds = $derived(new Set(downloads.map((d) => d.spotify_id)));
   let pollTimer: ReturnType<typeof setInterval> | null = null;
+  let keydownCleanup: (() => void) | null = null;
   let advancing = false;
+
+  function showToast(msg: string) {
+    toastMessage = msg;
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      toastMessage = '';
+    }, 2800);
+  }
+
+  function openTrackContextMenu(track: SpotifyTrack, e: MouseEvent) {
+    ctxMenu = { track, x: e.clientX, y: e.clientY };
+  }
+
+  async function handleAddToQueue(track: SpotifyTrack) {
+    queue = await queueAdd(track);
+    showToast(`Added "${track.name}" to Queue`);
+  }
 
   async function refreshStats() {
     const [stats, dls] = await Promise.all([getCacheStats(), downloadsList()]);
@@ -118,6 +142,7 @@
     try {
       await downloadTrack(track);
       await refreshStats();
+      showToast(`Downloaded "${track.name}" for offline playback`);
     } catch (err) {
       playbackError = `Download failed: ${String(err)}`;
     } finally {
@@ -382,9 +407,7 @@
       }
     }, 350);
 
-    return () => {
-      window.removeEventListener('keydown', onKeyDown);
-    };
+    keydownCleanup = () => window.removeEventListener('keydown', onKeyDown);
   });
 
   $effect(() => {
@@ -401,6 +424,7 @@
 
   onDestroy(() => {
     if (pollTimer) clearInterval(pollTimer);
+    if (keydownCleanup) keydownCleanup();
   });
 
   $effect(() => {
@@ -467,6 +491,7 @@
           onPlayTrack={(t) => playTrack(t, activeTracks)}
           onToggleLike={handleToggleLike}
           onDownloadTrack={handleDownloadTrack}
+          onContextMenu={openTrackContextMenu}
           onRefresh={openLikedSongs}
         />
       {:else if activeTab === 'playlist' && activePlaylist}
@@ -483,6 +508,7 @@
           onPlayTrack={(t) => playTrack(t, activeTracks)}
           onToggleLike={handleToggleLike}
           onDownloadTrack={handleDownloadTrack}
+          onContextMenu={openTrackContextMenu}
           onRefresh={() => activePlaylist && openPlaylist(activePlaylist)}
         />
       {:else if activeTab === 'lyrics'}
@@ -558,7 +584,7 @@
     onToggleLyrics={() => (activeTab = activeTab === 'lyrics' ? 'home' : 'lyrics')}
     onToggleQueue={() => (queueOpen = !queueOpen)}
     onOpenEq={() => (eqOpen = true)}
-    onOpenAltMatch={() => (altMatchOpen = true)}
+    onOpenAltMatch={() => { altMatchTrack = currentTrack; altMatchOpen = true; }}
   />
 
   <SpotifyLoginModal
@@ -572,10 +598,35 @@
 
   <AltMatchModal
     open={altMatchOpen}
-    track={currentTrack}
+    track={altMatchTrack ?? currentTrack}
     onClose={() => (altMatchOpen = false)}
     onSelect={handleSelectAlt}
   />
+
+  <TrackContextMenu
+    track={ctxMenu?.track ?? null}
+    x={ctxMenu?.x ?? 0}
+    y={ctxMenu?.y ?? 0}
+    onClose={() => (ctxMenu = null)}
+    onPlay={(t) => playTrack(t, activeTracks.length ? activeTracks : undefined)}
+    onAddToQueue={handleAddToQueue}
+    onToggleLike={handleToggleLike}
+    onDownload={handleDownloadTrack}
+    onAltMatch={(t) => {
+      altMatchTrack = t;
+      altMatchOpen = true;
+    }}
+    onCopyInfo={(t) => {
+      navigator.clipboard?.writeText(`${t.artists.join(', ')} - ${t.name}`);
+      showToast('Copied track info to clipboard');
+    }}
+  />
+
+  {#if toastMessage}
+    <div class="fixed bottom-24 right-5 z-40 rounded-full bg-rp-red text-white text-xs font-semibold px-4 py-2 shadow-xl">
+      {toastMessage}
+    </div>
+  {/if}
 
   <EqModal
     open={eqOpen}
