@@ -10,7 +10,7 @@ type HmacSha1 = Hmac<Sha1>;
 
 /// Sanitize a pasted sp_dc cookie (accepts raw value or 'sp_dc=...; ...').
 pub fn normalize_sp_dc(raw: &str) -> AppResult<String> {
-    let trimmed = raw.trim().trim_matches('"').trim_matches(''');
+    let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
     let value = if let Some(rest) = trimmed.strip_prefix("sp_dc=") {
         rest.split(';').next().unwrap_or("").trim()
     } else if let Some(idx) = trimmed.find("sp_dc=") {
