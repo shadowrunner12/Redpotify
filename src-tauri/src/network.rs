@@ -65,8 +65,23 @@ pub async fn test_connection(cfg: &ProxyConfig, target_url: &str) -> ProxyTestRe
         }
     };
 
-    match client.get(target_url).send().await {
-        Ok(resp) => {
+    // Hard 20-second ceiling at the async runtime level so DNS/SOCKS stalls never hang.
+    let timed = tokio::time::timeout(
+        Duration::from_secs(20),
+        client.get(target_url).timeout(Duration::from_secs(20)).send(),
+    )
+    .await;
+
+    match timed {
+        Err(_elapsed) => ProxyTestResult {
+            ok: false,
+            target: target_url.to_string(),
+            status_code: None,
+            latency_ms: start.elapsed().as_millis() as u64,
+            message: "Connection timed out after 20 seconds. Check your proxy host/port or VPN."
+                .to_string(),
+        },
+        Ok(Ok(resp)) => {
             let status = resp.status().as_u16();
             let ok = status < 500;
             ProxyTestResult {
@@ -81,7 +96,7 @@ pub async fn test_connection(cfg: &ProxyConfig, target_url: &str) -> ProxyTestRe
                 },
             }
         }
-        Err(err) => ProxyTestResult {
+        Ok(Err(err)) => ProxyTestResult {
             ok: false,
             target: target_url.to_string(),
             status_code: None,

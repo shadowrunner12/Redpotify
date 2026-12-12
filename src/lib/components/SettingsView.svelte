@@ -28,6 +28,7 @@
   let saving = $state(false);
   let saveMessage = $state('');
   let testing = $state(false);
+  let testSecondsLeft = $state(20);
   let testTarget = $state('https://open.spotify.com');
   let testResult: ProxyTestResult | null = $state(null);
   let checkingUpdate = $state(false);
@@ -55,11 +56,27 @@
 
   async function handleTestProxy() {
     testing = true;
+    testSecondsLeft = 20;
     testResult = null;
+    const countdown = setInterval(() => {
+      testSecondsLeft = Math.max(0, testSecondsLeft - 1);
+    }, 1000);
+    let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
     try {
       const updated = await saveSettings(draft);
       onSettingsUpdated(updated);
-      testResult = await testProxyConnection(testTarget);
+      const timeoutPromise = new Promise<ProxyTestResult>((resolve) => {
+        timeoutHandle = setTimeout(() => {
+          resolve({
+            ok: false,
+            target: testTarget,
+            status_code: null,
+            latency_ms: 20000,
+            message: 'Connection timed out after 20 seconds. Check your proxy host/port or VPN.',
+          });
+        }, 21000);
+      });
+      testResult = await Promise.race([testProxyConnection(testTarget), timeoutPromise]);
     } catch (err) {
       testResult = {
         ok: false,
@@ -69,6 +86,8 @@
         message: String(err),
       };
     } finally {
+      clearInterval(countdown);
+      if (timeoutHandle) clearTimeout(timeoutHandle);
       testing = false;
     }
   }
@@ -218,7 +237,7 @@
         disabled={testing}
         class="px-4 py-2 rounded-lg bg-rp-base hover:bg-rp-surfaceHover border border-rp-border text-xs font-semibold text-white disabled:opacity-50"
       >
-        {testing ? 'Testing...' : 'Test Connection'}
+        {testing ? `Testing... (${testSecondsLeft}s)` : 'Test Connection'}
       </button>
     </div>
 
