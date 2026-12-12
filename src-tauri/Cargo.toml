@@ -1,6 +1,6 @@
 [package]
 name = "redpotify"
-version = "0.1.0"
+version = "0.2.0"
 description = "Lightweight Spotify-style music player built with Rust and Tauri v2"
 authors = ["Redpotify"]
 edition = "2021"
@@ -22,6 +22,9 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 thiserror = "2"
 dirs = "5"
 chrono = { version = "0.4", features = ["serde"] }
+hmac = "0.12"
+sha1 = "0.10"
+urlencoding = "2"
 
 [profile.release]
 panic = "abort"

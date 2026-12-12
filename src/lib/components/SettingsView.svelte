@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { CheckCircle2, AlertCircle, Save, Trash2, Wifi } from 'lucide-svelte';
+  import { CheckCircle2, AlertCircle, Save, Trash2, Wifi, Sliders } from 'lucide-svelte';
   import type { AppInfo, AppSettings, CacheStats, ProxyTestResult } from '../types';
   import { clearCache, saveSettings, testProxyConnection } from '../api';
 
@@ -42,7 +42,6 @@
     testing = true;
     testResult = null;
     try {
-      // Save first so backend tests the latest proxy config
       const updated = await saveSettings(draft);
       onSettingsUpdated(updated);
       testResult = await testProxyConnection(testTarget);
@@ -69,7 +68,7 @@
   <div class="flex items-center justify-between">
     <div>
       <h1 class="text-2xl font-bold text-white">Settings</h1>
-      <p class="text-sm text-rp-muted mt-0.5">Network proxy, audio playback, and low-spec optimizations</p>
+      <p class="text-sm text-rp-muted mt-0.5">Proxy, Spotify internal API config, audio & low-spec mode</p>
     </div>
     <button
       type="button"
@@ -133,7 +132,6 @@
           <input
             type="text"
             bind:value={draft.proxy.host}
-            placeholder="127.0.0.1"
             class="w-full bg-rp-base border border-rp-border rounded-lg px-3 py-2 text-sm text-white outline-none focus:border-rp-red"
           />
         </label>
@@ -152,12 +150,12 @@
 
       <label class="flex items-center gap-2.5 pt-1 cursor-pointer">
         <input type="checkbox" bind:checked={draft.proxy.split_proxy} class="accent-rp-red w-4 h-4" />
-        <span class="text-xs text-white">Enable Split Proxy (use a separate proxy URL for audio sources)</span>
+        <span class="text-xs text-white">Enable Split Proxy (separate proxy URL for audio sources)</span>
       </label>
 
       {#if draft.proxy.split_proxy}
         <label class="block space-y-1">
-          <span class="text-xs text-rp-muted">Audio Source Proxy URL (optional, leave empty for direct)</span>
+          <span class="text-xs text-rp-muted">Audio Source Proxy URL (empty = direct)</span>
           <input
             type="text"
             value={draft.proxy.audio_proxy_url ?? ''}
@@ -169,7 +167,6 @@
       {/if}
     {/if}
 
-    <!-- Live Connection Test -->
     <div class="pt-2 border-t border-rp-border flex flex-wrap items-center gap-2">
       <input
         type="text"
@@ -206,10 +203,46 @@
     {/if}
   </section>
 
+  <!-- Updatable Spotify TOTP / Pathfinder Config -->
+  <section class="rounded-xl bg-rp-surface border border-rp-border p-5 space-y-4">
+    <div class="flex items-center gap-2">
+      <Sliders class="w-5 h-5 text-rp-red" />
+      <h2 class="text-base font-bold text-white">Spotify Internal API Config (No Rebuild Needed)</h2>
+    </div>
+    <p class="text-xs text-rp-muted">
+      If Spotify rotates its Web Player TOTP secret or Pathfinder GraphQL hash, update them here and click Save Changes.
+    </p>
+    <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+      <label class="block space-y-1 sm:col-span-2">
+        <span class="text-xs text-rp-muted">TOTP Secret</span>
+        <input
+          type="text"
+          bind:value={draft.spotify_endpoints.totp_secret}
+          class="w-full bg-rp-base border border-rp-border rounded-lg px-3 py-2 text-xs font-mono text-white outline-none focus:border-rp-red"
+        />
+      </label>
+      <label class="block space-y-1">
+        <span class="text-xs text-rp-muted">TOTP Version</span>
+        <input
+          type="number"
+          bind:value={draft.spotify_endpoints.totp_version}
+          class="w-full bg-rp-base border border-rp-border rounded-lg px-3 py-2 text-xs font-mono text-white outline-none focus:border-rp-red"
+        />
+      </label>
+    </div>
+    <label class="block space-y-1">
+      <span class="text-xs text-rp-muted">Pathfinder Home SHA-256 Hash</span>
+      <input
+        type="text"
+        bind:value={draft.spotify_endpoints.pathfinder_home_hash}
+        class="w-full bg-rp-base border border-rp-border rounded-lg px-3 py-2 text-xs font-mono text-white outline-none focus:border-rp-red"
+      />
+    </label>
+  </section>
+
   <!-- Performance & Playback -->
   <section class="rounded-xl bg-rp-surface border border-rp-border p-5 space-y-4">
     <h2 class="text-base font-bold text-white">Playback & Old-Laptop Performance</h2>
-
     <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
       <label class="block space-y-1">
         <span class="text-xs text-rp-muted">Preferred Audio Quality</span>
@@ -240,7 +273,7 @@
       <label class="flex items-center justify-between cursor-pointer">
         <div>
           <div class="text-sm font-medium text-white">Low-Spec Mode</div>
-          <div class="text-xs text-rp-muted">Disables UI animations & reduces GPU/RAM usage on older laptops</div>
+          <div class="text-xs text-rp-muted">Disables animations & reduces GPU/RAM usage</div>
         </div>
         <input type="checkbox" bind:checked={draft.low_spec_mode} class="accent-rp-red w-4 h-4" />
       </label>
@@ -256,17 +289,9 @@
       <label class="flex items-center justify-between cursor-pointer">
         <div>
           <div class="text-sm font-medium text-white">Normalize Volume</div>
-          <div class="text-xs text-rp-muted">Balance loudness across different audio sources</div>
+          <div class="text-xs text-rp-muted">Balance loudness across audio sources</div>
         </div>
         <input type="checkbox" bind:checked={draft.normalize_volume} class="accent-rp-red w-4 h-4" />
-      </label>
-
-      <label class="flex items-center justify-between cursor-pointer">
-        <div>
-          <div class="text-sm font-medium text-white">Minimize to System Tray</div>
-          <div class="text-xs text-rp-muted">Keep playing audio with minimal memory in background</div>
-        </div>
-        <input type="checkbox" bind:checked={draft.minimize_to_tray} class="accent-rp-red w-4 h-4" />
       </label>
     </div>
   </section>

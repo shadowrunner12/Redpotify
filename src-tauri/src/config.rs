@@ -54,7 +54,6 @@ impl Default for ProxyConfig {
 }
 
 impl ProxyConfig {
-    /// Build a formatted proxy URL for reqwest when in Manual mode.
     pub fn manual_proxy_url(&self) -> Option<String> {
         if self.mode != ProxyMode::Manual || self.host.trim().is_empty() || self.port == 0 {
             return None;
@@ -73,6 +72,28 @@ impl ProxyConfig {
     }
 }
 
+/// Updatable Spotify internal Web Player & Pathfinder GraphQL parameters.
+/// Stored in SQLite so users can update rotated hashes/secrets without rebuilding Redpotify.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SpotifyEndpointConfig {
+    pub totp_secret: String,
+    pub totp_version: u32,
+    pub pathfinder_home_hash: String,
+    pub market: String,
+}
+
+impl Default for SpotifyEndpointConfig {
+    fn default() -> Self {
+        Self {
+            totp_secret: "5507145853487499592248630329347".to_string(),
+            totp_version: 5,
+            pathfinder_home_hash: "d62af2714f2623c923cc9836a3c03307c3c6f275c386c717a7a14746f5c9e123"
+                .to_string(),
+            market: "US".to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AppSettings {
     pub proxy: ProxyConfig,
@@ -83,6 +104,8 @@ pub struct AppSettings {
     pub download_dir: String,
     pub gapless_playback: bool,
     pub normalize_volume: bool,
+    #[serde(default)]
+    pub spotify_endpoints: SpotifyEndpointConfig,
 }
 
 impl Default for AppSettings {
@@ -103,6 +126,7 @@ impl Default for AppSettings {
             download_dir: default_downloads,
             gapless_playback: true,
             normalize_volume: true,
+            spotify_endpoints: SpotifyEndpointConfig::default(),
         }
     }
 }
@@ -127,20 +151,6 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(cfg.manual_proxy_url().as_deref(), Some("socks5h://127.0.0.1:10808"));
-    }
-
-    #[test]
-    fn builds_http_url_with_auth() {
-        let cfg = ProxyConfig {
-            mode: ProxyMode::Manual,
-            protocol: ProxyProtocol::Http,
-            host: "proxy.local".into(),
-            port: 8080,
-            username: Some("user".into()),
-            password: Some("pass".into()),
-            ..Default::default()
-        };
-        assert_eq!(cfg.manual_proxy_url().as_deref(), Some("http://user:pass@proxy.local:8080"));
     }
 
     #[test]

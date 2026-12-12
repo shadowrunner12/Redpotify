@@ -16,7 +16,6 @@
   scrollbar-color: #2c2c34 transparent;
 }
 
-/* Low-spec mode strips transitions & animations for older laptops */
 .low-spec *,
 .low-spec *::before,
 .low-spec *::after {

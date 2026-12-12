@@ -15,25 +15,18 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-node@v4
         with:
           node-version: 20
-          cache: npm
-
       - uses: dtolnay/rust-toolchain@stable
-
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri -> target
-
       - name: Install frontend dependencies
-        run: npm ci || npm install
-
+        run: npm install
       - name: Run Rust unit tests before release
         working-directory: src-tauri
         run: cargo test
-
       - name: Build Tauri app & publish GitHub Release
         uses: tauri-apps/tauri-action@v0
         env:

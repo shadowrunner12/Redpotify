@@ -13,6 +13,13 @@ export interface ProxyConfig {
   audio_proxy_url: string | null;
 }
 
+export interface SpotifyEndpointConfig {
+  totp_secret: string;
+  totp_version: number;
+  pathfinder_home_hash: string;
+  market: string;
+}
+
 export interface AppSettings {
   proxy: ProxyConfig;
   audio_quality: AudioQuality;
@@ -22,6 +29,7 @@ export interface AppSettings {
   download_dir: string;
   gapless_playback: boolean;
   normalize_volume: boolean;
+  spotify_endpoints: SpotifyEndpointConfig;
 }
 
 export interface ProxyTestResult {
@@ -46,4 +54,48 @@ export interface AppInfo {
   data_dir: string;
 }
 
-export type NavTab = 'home' | 'search' | 'library' | 'downloads' | 'settings';
+export interface SpotifyAuthStatus {
+  logged_in: boolean;
+  user_id: string | null;
+  display_name: string | null;
+  avatar_url: string | null;
+}
+
+export interface SpotifyTrack {
+  id: string;
+  name: string;
+  artists: string[];
+  album_name: string;
+  duration_ms: number;
+  cover_url: string | null;
+  is_liked: boolean;
+}
+
+export interface SpotifyPlaylist {
+  id: string;
+  name: string;
+  description: string;
+  owner: string;
+  track_count: number;
+  cover_url: string | null;
+}
+
+export interface HomeCard {
+  id: string;
+  kind: string;
+  title: string;
+  subtitle: string;
+  cover_url: string | null;
+}
+
+export interface HomeSection {
+  title: string;
+  items: HomeCard[];
+}
+
+export interface SearchResults {
+  tracks: SpotifyTrack[];
+  playlists: SpotifyPlaylist[];
+}
+
+export type NavTab = 'home' | 'search' | 'library' | 'playlist' | 'downloads' | 'settings';

@@ -1,5 +1,6 @@
 use crate::config::AppSettings;
 use crate::error::AppResult;
+use crate::spotify::models::{SpotifySession, SpotifyTrack};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -114,18 +115,82 @@ impl Database {
         Ok(())
     }
 
+    pub fn load_spotify_session(&self) -> AppResult<Option<SpotifySession>> {
+        let conn = self.conn.lock().expect("db lock poisoned");
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value FROM kv_settings WHERE key = ?1",
+                params!["spotify_session"],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        match raw {
+            Some(json) => Ok(Some(serde_json::from_str(&json)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn save_spotify_session(&self, session: &SpotifySession) -> AppResult<()> {
+        let conn = self.conn.lock().expect("db lock poisoned");
+        let json = serde_json::to_string(session)?;
+        let now = chrono::Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO kv_settings (key, value, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            params!["spotify_session", json, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_spotify_session(&self) -> AppResult<()> {
+        let conn = self.conn.lock().expect("db lock poisoned");
+        conn.execute("DELETE FROM kv_settings WHERE key = ?1", params!["spotify_session"])?;
+        Ok(())
+    }
+
+    pub fn cache_tracks(&self, tracks: &[SpotifyTrack]) -> AppResult<()> {
+        if tracks.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().expect("db lock poisoned");
+        let tx = conn.transaction()?;
+        let now = chrono::Utc::now().to_rfc3339();
+        for t in tracks {
+            let payload = serde_json::to_string(t)?;
+            tx.execute(
+                "INSERT INTO cached_tracks (spotify_id, title, artist, album, duration_ms, cover_url, payload_json, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(spotify_id) DO UPDATE SET
+                   title = excluded.title,
+                   artist = excluded.artist,
+                   album = excluded.album,
+                   duration_ms = excluded.duration_ms,
+                   cover_url = excluded.cover_url,
+                   payload_json = excluded.payload_json,
+                   updated_at = excluded.updated_at",
+                params![
+                    t.id,
+                    t.name,
+                    t.artists.join(", "),
+                    t.album_name,
+                    t.duration_ms as i64,
+                    t.cover_url,
+                    payload,
+                    now
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn cache_stats(&self) -> AppResult<CacheStats> {
         let conn = self.conn.lock().expect("db lock poisoned");
-        let cached_tracks: u64 = conn.query_row(
-            "SELECT COUNT(*) FROM cached_tracks",
-            [],
-            |row| row.get(0),
-        )?;
-        let offline_downloads: u64 = conn.query_row(
-            "SELECT COUNT(*) FROM offline_downloads",
-            [],
-            |row| row.get(0),
-        )?;
+        let cached_tracks: u64 =
+            conn.query_row("SELECT COUNT(*) FROM cached_tracks", [], |row| row.get(0))?;
+        let offline_downloads: u64 =
+            conn.query_row("SELECT COUNT(*) FROM offline_downloads", [], |row| row.get(0))?;
         let db_size_bytes = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
 
         Ok(CacheStats {
@@ -145,7 +210,7 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{AudioQuality, ProxyMode};
+    use crate::config::{AudioQuality, ProxyConfig, ProxyMode};
 
     #[test]
     fn settings_roundtrip_in_sqlite() {
@@ -153,7 +218,7 @@ mod tests {
         let settings = AppSettings {
             low_spec_mode: true,
             audio_quality: AudioQuality::Lossless,
-            proxy: crate::config::ProxyConfig {
+            proxy: ProxyConfig {
                 mode: ProxyMode::Manual,
                 port: 7890,
                 ..Default::default()
@@ -167,10 +232,32 @@ mod tests {
     }
 
     #[test]
-    fn cache_stats_defaults_to_zero() {
+    fn session_and_track_cache_roundtrip() {
         let db = Database::open_in_memory().expect("open in-memory db");
-        let stats = db.cache_stats().expect("stats");
-        assert_eq!(stats.cached_tracks, 0);
-        assert_eq!(stats.offline_downloads, 0);
+        let session = SpotifySession {
+            sp_dc: "test_cookie_value".to_string(),
+            access_token: "token_abc".to_string(),
+            expires_at_ms: 9_999_999_999_999,
+            user_id: Some("u1".to_string()),
+            display_name: Some("Tester".to_string()),
+            avatar_url: None,
+        };
+        db.save_spotify_session(&session).expect("save session");
+        assert_eq!(db.load_spotify_session().expect("load"), Some(session));
+
+        let track = SpotifyTrack {
+            id: "trk1".to_string(),
+            name: "Red Song".to_string(),
+            artists: vec!["Artist A".to_string()],
+            album_name: "Album X".to_string(),
+            duration_ms: 210_000,
+            cover_url: None,
+            is_liked: true,
+        };
+        db.cache_tracks(&[track]).expect("cache track");
+        assert_eq!(db.cache_stats().expect("stats").cached_tracks, 1);
+
+        db.clear_spotify_session().expect("clear session");
+        assert_eq!(db.load_spotify_session().expect("load"), None);
     }
 }

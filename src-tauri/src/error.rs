@@ -11,8 +11,12 @@ pub enum AppError {
     Serde(#[from] serde_json::Error),
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
-    #[error("Invalid configuration: {0}")]
+    #[error("Configuration error: {0}")]
     Config(String),
+    #[error("Spotify authentication required: {0}")]
+    Auth(String),
+    #[error("Spotify API error: {0}")]
+    Spotify(String),
 }
 
 impl Serialize for AppError {

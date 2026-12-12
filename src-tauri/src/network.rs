@@ -19,20 +19,17 @@ pub enum ProxyTarget {
     AudioSource,
 }
 
-/// Build an HTTP client configured according to Redpotify's proxy settings.
 pub fn build_http_client(cfg: &ProxyConfig, target: ProxyTarget) -> AppResult<Client> {
     let mut builder = Client::builder()
-        .timeout(Duration::from_secs(15))
-        .connect_timeout(Duration::from_secs(10))
-        .user_agent("Redpotify/0.1.0 (Windows NT 10.0; Win64; x64)");
+        .timeout(Duration::from_secs(20))
+        .connect_timeout(Duration::from_secs(12))
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
 
     match cfg.mode {
         ProxyMode::None => {
             builder = builder.no_proxy();
         }
-        ProxyMode::System => {
-            // reqwest uses system/environment proxy automatically when not disabled
-        }
+        ProxyMode::System => {}
         ProxyMode::Manual => {
             let proxy_url = if target == ProxyTarget::AudioSource && cfg.split_proxy {
                 cfg.audio_proxy_url.clone()
