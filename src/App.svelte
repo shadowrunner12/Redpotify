@@ -437,7 +437,7 @@
     pollTimer = setInterval(async () => {
       const st = await playerGetState();
       playback = st;
-      if (st.finished && !advancing) {
+      if (st.finished && !st.is_loading && !advancing && !playbackError) {
         advancing = true;
         await handleNext();
         advancing = false;

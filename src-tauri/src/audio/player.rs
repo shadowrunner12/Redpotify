@@ -103,9 +103,15 @@ impl AudioPlayer {
                                                 st.finished = false;
                                                 st.source_label = Some(source_label);
                                             }
+                                            continue;
                                         }
                                     }
                                 }
+                            }
+                            if let Ok(mut st) = state_bg.lock() {
+                                st.is_playing = false;
+                                st.is_loading = false;
+                                st.finished = false;
                             }
                         }
                         PlayerCmd::Play => {
@@ -177,6 +183,9 @@ impl AudioPlayer {
     pub fn set_loading(&self, loading: bool) {
         if let Ok(mut st) = self.state.lock() {
             st.is_loading = loading;
+            if loading {
+                st.finished = false;
+            }
         }
     }
 
