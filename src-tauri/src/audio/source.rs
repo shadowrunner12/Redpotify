@@ -37,16 +37,43 @@ const PIPED_INSTANCES: &[&str] = &[
     "https://pipedapi.leptons.xyz",
 ];
 
+const DEFAULT_MONOCHROME_HOSTS: &[&str] = &[
+    "https://tracks.monochrome.st",
+];
+
+const DEFAULT_HIFI_HOSTS: &[&str] = &[
+    "https://api.monochrome.tf",
+    "https://singapore-1.monochrome.tf",
+    "https://frankfurt-1.monochrome.tf",
+    "https://ohio-1.monochrome.tf",
+    "https://hifi-one.spotisaver.net",
+    "https://hifi-two.spotisaver.net",
+    "https://triton.squid.wtf",
+    "https://monochrome-api.samidy.com",
+];
+
 #[derive(Clone)]
 struct CachedVisitorData {
     fetched_at_secs: u64,
     visitor_id: String,
 }
 
+#[derive(Clone)]
+struct CachedLosslessSources {
+    fetched_at_secs: u64,
+    monochrome_hosts: Vec<String>,
+    hifi_hosts: Vec<String>,
+}
+
 static VISITOR_CACHE: OnceLock<RwLock<Option<CachedVisitorData>>> = OnceLock::new();
+static LOSSLESS_CACHE: OnceLock<RwLock<Option<CachedLosslessSources>>> = OnceLock::new();
 
 fn visitor_cache() -> &'static RwLock<Option<CachedVisitorData>> {
     VISITOR_CACHE.get_or_init(|| RwLock::new(None))
+}
+
+fn lossless_cache() -> &'static RwLock<Option<CachedLosslessSources>> {
+    LOSSLESS_CACHE.get_or_init(|| RwLock::new(None))
 }
 
 #[cfg(windows)]
@@ -59,8 +86,335 @@ fn apply_no_window(cmd: &mut Command) {
 #[cfg(not(windows))]
 fn apply_no_window(_cmd: &mut Command) {}
 
+/// Pure-Rust base64 decoder (supports standard + URL-safe alphabets, with or without '=' padding).
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for &b in input.as_bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' | b'\n' | b'\r' | b' ' | b'\t' => continue,
+            _ => return None,
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Some(out)
+}
+
+fn clean_search_query(raw: &str) -> String {
+    let mut q = raw.to_string();
+    for pat in [
+        "(Official Audio)",
+        "(Official Video)",
+        "(Official Music Video)",
+        "(Official Lyric Video)",
+        "(Lyric Video)",
+        "[Official Audio]",
+        "[Official Video]",
+        "Official Audio",
+        "Official Video",
+    ] {
+        q = q.replace(pat, "");
+    }
+    q.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn titles_roughly_match(query: &str, candidate_title: &str) -> bool {
+    let q_lower = query.to_lowercase();
+    let c_lower = candidate_title.to_lowercase();
+    let words: Vec<&str> = q_lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() >= 3)
+        .collect();
+    if words.is_empty() {
+        return true;
+    }
+    let hits = words.iter().filter(|w| c_lower.contains(*w)).count();
+    hits * 2 >= words.len().min(4)
+}
+
+/// Fetch hourly-probed Monochrome / HiFi-API hosts from Spotube's lossless-sources registry,
+/// falling back to built-in verified endpoints.
+async fn get_lossless_hosts(client: &Client) -> (Vec<String>, Vec<String>) {
+    let now_secs = chrono::Utc::now().timestamp().max(0) as u64;
+    {
+        let guard = lossless_cache().read().await;
+        if let Some(cached) = guard
+            .as_ref()
+            .filter(|c| now_secs.saturating_sub(c.fetched_at_secs) < 3600)
+        {
+            return (cached.monochrome_hosts.clone(), cached.hifi_hosts.clone());
+        }
+    }
+
+    let mut mono: Vec<String> = DEFAULT_MONOCHROME_HOSTS.iter().map(|s| (*s).to_string()).collect();
+    let mut hifi: Vec<String> = DEFAULT_HIFI_HOSTS.iter().map(|s| (*s).to_string()).collect();
+
+    if let Ok(resp) = client
+        .get("https://raw.githubusercontent.com/kipavy/spotube-plugin-lossless-sources/main/sources.json")
+        .timeout(Duration::from_secs(6))
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(json) = resp.json::<Value>().await {
+                if let Some(arr) = json.get("sources").and_then(Value::as_array) {
+                    let mut live_mono = Vec::new();
+                    let mut live_hifi = Vec::new();
+                    for entry in arr {
+                        let typ = entry.get("type").and_then(Value::as_str).unwrap_or("");
+                        let url = entry
+                            .get("url")
+                            .or_else(|| entry.get("baseUrl"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim_end_matches('/')
+                            .to_string();
+                        if !url.starts_with("http") {
+                            continue;
+                        }
+                        if typ.eq_ignore_ascii_case("monochrome") && !live_mono.contains(&url) {
+                            live_mono.push(url);
+                        } else if !live_hifi.contains(&url) {
+                            live_hifi.push(url);
+                        }
+                    }
+                    for d in mono {
+                        if !live_mono.contains(&d) {
+                            live_mono.push(d);
+                        }
+                    }
+                    for d in hifi {
+                        if !live_hifi.contains(&d) {
+                            live_hifi.push(d);
+                        }
+                    }
+                    mono = live_mono;
+                    hifi = live_hifi;
+                }
+            }
+        }
+    }
+
+    let mut guard = lossless_cache().write().await;
+    *guard = Some(CachedLosslessSources {
+        fetched_at_secs: now_secs,
+        monochrome_hosts: mono.clone(),
+        hifi_hosts: hifi.clone(),
+    });
+    (mono, hifi)
+}
+
+/// Engine 1 (Spotube Lossless Architecture): Monochrome direct FLAC + HiFi-API (Tidal BTS manifest).
+/// Completely independent of YouTube — immune to YouTube VPN bot checks!
+async fn resolve_via_monochrome_and_hifi(
+    client: &Client,
+    clean_query: &str,
+    quality: &AudioQuality,
+) -> Result<ResolvedStream, String> {
+    let (mono_hosts, hifi_hosts) = get_lossless_hosts(client).await;
+    let encoded_q = urlencoding::encode(clean_query);
+    let mut last_err = "no match".to_string();
+
+    // 1A. Monochrome direct FLAC (/search/tracks?q=... -> /track/{id})
+    for base in mono_hosts.iter().take(2) {
+        let search_url = format!("{base}/search/tracks?q={encoded_q}");
+        let Ok(resp) = client
+            .get(&search_url)
+            .timeout(Duration::from_secs(8))
+            .header("Accept", "application/json")
+            .send()
+            .await
+        else {
+            last_err = format!("monochrome connect err ({base})");
+            continue;
+        };
+        if !resp.status().is_success() {
+            last_err = format!("monochrome HTTP {}", resp.status().as_u16());
+            continue;
+        }
+        let Ok(json) = resp.json::<Value>().await else {
+            continue;
+        };
+        let items = json
+            .pointer("/data/items")
+            .or_else(|| json.get("items"))
+            .or_else(|| json.get("tracks"))
+            .and_then(Value::as_array);
+        let Some(items) = items else {
+            continue;
+        };
+        for item in items.iter().take(5) {
+            let title = item.get("title").and_then(Value::as_str).unwrap_or("");
+            let artist = item
+                .pointer("/artist/name")
+                .or_else(|| item.pointer("/artists/0/name"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let combined = format!("{artist} {title}");
+            if !titles_roughly_match(clean_query, &combined) {
+                continue;
+            }
+            let id_str = item
+                .get("id")
+                .and_then(|v| v.as_str().map(String::from).or_else(|| v.as_u64().map(|n| n.to_string())));
+            let Some(tid) = id_str.filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            return Ok(ResolvedStream {
+                url: format!("{base}/track/{tid}"),
+                provider: "monochrome".to_string(),
+                source_id: tid,
+                title: if artist.is_empty() {
+                    title.to_string()
+                } else {
+                    format!("{artist} - {title}")
+                },
+                mime_type: "audio/flac".to_string(),
+                user_agent: None,
+            });
+        }
+    }
+
+    // 1B. HiFi-API mirrors (/search/?s=... -> /track/?id=...&quality=...)
+    let hifi_quality = match quality {
+        AudioQuality::Low => "LOW",
+        AudioQuality::Medium | AudioQuality::High => "HIGH",
+        AudioQuality::Lossless => "LOSSLESS",
+    };
+
+    for base in hifi_hosts.iter().take(5) {
+        let search_url = format!("{base}/search/?s={encoded_q}");
+        let Ok(resp) = client
+            .get(&search_url)
+            .timeout(Duration::from_secs(7))
+            .header("Accept", "application/json")
+            .send()
+            .await
+        else {
+            last_err = format!("hifi connect err ({base})");
+            continue;
+        };
+        if !resp.status().is_success() {
+            last_err = format!("hifi HTTP {}", resp.status().as_u16());
+            continue;
+        }
+        let Ok(json) = resp.json::<Value>().await else {
+            continue;
+        };
+        let items = json
+            .pointer("/data/items")
+            .or_else(|| json.get("items"))
+            .and_then(Value::as_array);
+        let Some(items) = items else {
+            continue;
+        };
+
+        for item in items.iter().take(5) {
+            let title = item.get("title").and_then(Value::as_str).unwrap_or("");
+            let artist = item
+                .pointer("/artist/name")
+                .or_else(|| item.pointer("/artists/0/name"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let combined = format!("{artist} {title}");
+            if !titles_roughly_match(clean_query, &combined) {
+                continue;
+            }
+            let id_str = item
+                .get("id")
+                .and_then(|v| v.as_str().map(String::from).or_else(|| v.as_u64().map(|n| n.to_string())));
+            let Some(tid) = id_str.filter(|s| !s.is_empty()) else {
+                continue;
+            };
+
+            let track_url = format!("{base}/track/?id={tid}&quality={hifi_quality}");
+            let Ok(t_resp) = client
+                .get(&track_url)
+                .timeout(Duration::from_secs(8))
+                .header("Accept", "application/json")
+                .send()
+                .await
+            else {
+                continue;
+            };
+            if !t_resp.status().is_success() {
+                last_err = format!("hifi track HTTP {}", t_resp.status().as_u16());
+                continue;
+            }
+            let Ok(t_json) = t_resp.json::<Value>().await else {
+                continue;
+            };
+            if let Some(direct) = t_json
+                .pointer("/data/OriginalTrackUrl")
+                .or_else(|| t_json.pointer("/OriginalTrackUrl"))
+                .and_then(Value::as_str)
+                .filter(|u| u.starts_with("http"))
+            {
+                return Ok(ResolvedStream {
+                    url: direct.to_string(),
+                    provider: "hifi".to_string(),
+                    source_id: tid,
+                    title: format!("{artist} - {title}"),
+                    mime_type: if hifi_quality == "LOSSLESS" {
+                        "audio/flac".to_string()
+                    } else {
+                        "audio/mp4".to_string()
+                    },
+                    user_agent: None,
+                });
+            }
+
+            let manifest_b64 = t_json
+                .pointer("/data/manifest")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let manifest_mime = t_json
+                .pointer("/data/manifestMimeType")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if !manifest_b64.is_empty() && !manifest_mime.contains("dash+xml") {
+                if let Some(decoded) = decode_base64(manifest_b64) {
+                    if let Ok(m_json) = serde_json::from_slice::<Value>(&decoded) {
+                        if let Some(stream_url) = m_json
+                            .pointer("/urls/0")
+                            .and_then(Value::as_str)
+                            .filter(|u| u.starts_with("http"))
+                        {
+                            let mime = m_json
+                                .get("mimeType")
+                                .and_then(Value::as_str)
+                                .unwrap_or("audio/mp4")
+                                .to_string();
+                            return Ok(ResolvedStream {
+                                url: stream_url.to_string(),
+                                provider: "hifi".to_string(),
+                                source_id: tid,
+                                title: format!("{artist} - {title}"),
+                                mime_type: mime,
+                                user_agent: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Err(last_err)
+}
+
 /// Fetch an anonymous YouTube visitorData ID from sw.js_data (cached 1 hour).
-/// Used by SimpMusic / NewPipe / yt-dlp so InnerTube player clients don't get rejected.
 async fn fetch_anonymous_visitor_data(client: &Client) -> Option<String> {
     let now_secs = chrono::Utc::now().timestamp().max(0) as u64;
     {
@@ -415,7 +769,6 @@ fn find_ytdlp_binary() -> Option<PathBuf> {
     None
 }
 
-/// Automatically downloads official yt-dlp binary into Redpotify's local bin folder (one-time, silent).
 async fn ensure_ytdlp_binary(client: &Client) -> Option<PathBuf> {
     if let Some(existing) = find_ytdlp_binary() {
         return Some(existing);
@@ -540,7 +893,7 @@ fn pick_best_innertube_audio(json: &Value, quality: &AudioQuality) -> Option<(St
     best.map(|(_, u, m)| (u, m))
 }
 
-/// Engine 1: Direct YouTube InnerTube `/youtubei/v1/player` with Nov 2026 clients + X-YouTube-Client-Name + visitorData.
+/// Engine 3: Direct YouTube InnerTube `/youtubei/v1/player` against both music.youtube.com & www.youtube.com.
 async fn resolve_via_innertube(
     client: &Client,
     source_id: &str,
@@ -623,45 +976,53 @@ async fn resolve_via_innertube(
         ),
     ];
 
+    let endpoints = [
+        "https://music.youtube.com/youtubei/v1/player?prettyPrint=false",
+        "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+    ];
+
     for (name, client_num, client_ver, ua, mut payload) in clients {
         if let Some(ref vis) = visitor {
             payload["context"]["client"]["visitorData"] = Value::String(vis.clone());
         }
-        let mut req = client
-            .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
-            .timeout(Duration::from_secs(12))
-            .header("User-Agent", ua)
-            .header("X-YouTube-Client-Name", client_num)
-            .header("X-YouTube-Client-Version", client_ver)
-            .header("Content-Type", "application/json")
-            .json(&payload);
+        for endpoint in endpoints {
+            let mut req = client
+                .post(endpoint)
+                .timeout(Duration::from_secs(10))
+                .header("User-Agent", ua)
+                .header("X-YouTube-Client-Name", client_num)
+                .header("X-YouTube-Client-Version", client_ver)
+                .header("Content-Type", "application/json")
+                .json(&payload);
 
-        if let Some(ref vis) = visitor {
-            req = req.header("X-Goog-Visitor-Id", vis);
-        }
+            if let Some(ref vis) = visitor {
+                req = req.header("X-Goog-Visitor-Id", vis);
+            }
 
-        match req.send().await {
-            Ok(resp) if resp.status().is_success() => {
-                if let Ok(json) = resp.json::<Value>().await {
-                    if let Some((url, mime)) = pick_best_innertube_audio(&json, quality) {
-                        return Ok((url, mime, ua.to_string()));
+            match req.send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    if let Ok(json) = resp.json::<Value>().await {
+                        if let Some((url, mime)) = pick_best_innertube_audio(&json, quality) {
+                            return Ok((url, mime, ua.to_string()));
+                        }
+                        let play_status = json
+                            .pointer("/playabilityStatus/status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("NO_FORMATS");
+                        let reason = json
+                            .pointer("/playabilityStatus/reason")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        last_status = format!("{name}:{play_status} {reason}").trim().to_string();
+                        break;
                     }
-                    let play_status = json
-                        .pointer("/playabilityStatus/status")
-                        .and_then(Value::as_str)
-                        .unwrap_or("NO_FORMATS");
-                    let reason = json
-                        .pointer("/playabilityStatus/reason")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    last_status = format!("{name}:{play_status} {reason}").trim().to_string();
                 }
-            }
-            Ok(resp) => {
-                last_status = format!("{name}:HTTP {}", resp.status().as_u16());
-            }
-            Err(e) => {
-                last_status = format!("{name}:{e}");
+                Ok(resp) => {
+                    last_status = format!("{name}:HTTP {}", resp.status().as_u16());
+                }
+                Err(e) => {
+                    last_status = format!("{name}:{e}");
+                }
             }
         }
     }
@@ -669,24 +1030,19 @@ async fn resolve_via_innertube(
     Err(last_status)
 }
 
-/// Engine 2: JioSaavn 320kbps direct MP4/AAC audio (Spotube's non-YouTube audio source, immune to YouTube bot checks).
+/// Engine 2: JioSaavn 320kbps direct MP4/AAC audio (immune to YouTube bot checks).
 async fn resolve_via_jiosaavn(
     client: &Client,
-    title: &str,
+    clean_query: &str,
     quality: &AudioQuality,
 ) -> Option<ResolvedStream> {
-    let clean_query = title
-        .replace("(Official Audio)", "")
-        .replace("(Official Video)", "")
-        .replace("(Official Music Video)", "")
-        .replace("[Official Audio]", "");
     let url = format!(
         "https://saavn.dev/api/search/songs?query={}&limit=5",
-        urlencoding::encode(clean_query.trim())
+        urlencoding::encode(clean_query)
     );
     let resp = client
         .get(&url)
-        .timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(8))
         .header("Accept", "application/json")
         .send()
         .await
@@ -703,6 +1059,14 @@ async fn resolve_via_jiosaavn(
     };
 
     for song in results {
+        let sname = song.get("name").and_then(Value::as_str).unwrap_or("");
+        let primary_artists = song
+            .pointer("/artists/primary/0/name")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if !titles_roughly_match(clean_query, &format!("{primary_artists} {sname}")) {
+            continue;
+        }
         let Some(urls) = song.get("downloadUrl").and_then(Value::as_array) else {
             continue;
         };
@@ -720,16 +1084,11 @@ async fn resolve_via_jiosaavn(
                 .and_then(Value::as_str)
                 .unwrap_or("saavn")
                 .to_string();
-            let sname = song
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or(title)
-                .to_string();
             return Some(ResolvedStream {
                 url: stream_url.to_string(),
                 provider: "jiosaavn".to_string(),
                 source_id: sid,
-                title: sname,
+                title: sname.to_string(),
                 mime_type: "audio/mp4".to_string(),
                 user_agent: None,
             });
@@ -738,7 +1097,53 @@ async fn resolve_via_jiosaavn(
     None
 }
 
-/// Engine 3: Silent auto-managed yt-dlp (downloads yt-dlp.exe automatically if missing, ZERO CMD windows).
+async fn run_ytdlp_attempt(
+    bin: PathBuf,
+    vid_url: String,
+    proxy_arg: Option<String>,
+    extra_args: Vec<String>,
+) -> Result<String, String> {
+    let out = tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new(bin);
+        apply_no_window(&mut cmd);
+        cmd.args([
+            "-f",
+            "bestaudio[ext=m4a]/bestaudio",
+            "-g",
+            "--no-warnings",
+            "--no-playlist",
+        ]);
+        if let Some(p) = proxy_arg {
+            cmd.args(["--proxy", &p]);
+        }
+        for a in extra_args {
+            cmd.arg(a);
+        }
+        cmd.arg(vid_url);
+        cmd.output()
+    })
+    .await
+    .map_err(|e| format!("task err: {e}"))?
+    .map_err(|e| format!("exec err: {e}"))?;
+
+    if out.status.success() {
+        let direct = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if direct.starts_with("http") {
+            return Ok(direct);
+        }
+    }
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let snippet = stderr.lines().last().unwrap_or("failed").trim();
+    Err(snippet.chars().take(120).collect())
+}
+
+/// Engine 4: Silent auto-managed yt-dlp with automatic browser cookie fallback if YouTube flags VPN IP.
 async fn resolve_via_ytdlp(
     client: &Client,
     source_id: &str,
@@ -760,36 +1165,20 @@ async fn resolve_via_ytdlp(
     };
 
     let vid_url = format!("https://www.youtube.com/watch?v={source_id}");
-    let out = tokio::task::spawn_blocking(move || {
-        let mut cmd = Command::new(bin);
-        apply_no_window(&mut cmd);
-        cmd.args([
-            "-f",
-            "bestaudio[ext=m4a]/bestaudio",
-            "-g",
-            "--no-warnings",
-            "--no-playlist",
-        ]);
-        if let Some(p) = proxy_arg {
-            cmd.args(["--proxy", &p]);
-        }
-        cmd.arg(vid_url);
-        cmd.output()
-    })
+    let first_err = match run_ytdlp_attempt(
+        bin.clone(),
+        vid_url.clone(),
+        proxy_arg.clone(),
+        vec![
+            "--extractor-args".to_string(),
+            "youtube:player_client=android_vr,tv,web_embedded".to_string(),
+        ],
+    )
     .await
-    .map_err(|e| format!("task err: {e}"))?
-    .map_err(|e| format!("exec err: {e}"))?;
-
-    if out.status.success() {
-        let direct = String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        if direct.starts_with("http") {
+    {
+        Ok(url) => {
             return Ok(ResolvedStream {
-                url: direct,
+                url,
                 provider: "yt-dlp".to_string(),
                 source_id: source_id.to_string(),
                 title: title.to_string(),
@@ -797,21 +1186,78 @@ async fn resolve_via_ytdlp(
                 user_agent: None,
             });
         }
+        Err(e) => e,
+    };
+
+    // If YouTube flagged the VPN IP as a bot, try local cookies file or installed browser cookies silently
+    if first_err.contains("not a bot") || first_err.contains("Sign in") || first_err.contains("LOGIN_REQUIRED") {
+        let custom_cookies = app_data_dir().join("youtube_cookies.txt");
+        if custom_cookies.exists() {
+            if let Ok(url) = run_ytdlp_attempt(
+                bin.clone(),
+                vid_url.clone(),
+                proxy_arg.clone(),
+                vec!["--cookies".to_string(), custom_cookies.to_string_lossy().to_string()],
+            )
+            .await
+            {
+                return Ok(ResolvedStream {
+                    url,
+                    provider: "yt-dlp".to_string(),
+                    source_id: source_id.to_string(),
+                    title: title.to_string(),
+                    mime_type: "audio/mp4".to_string(),
+                    user_agent: None,
+                });
+            }
+        }
+
+        for browser in ["firefox", "edge", "chrome", "brave"] {
+            if let Ok(url) = run_ytdlp_attempt(
+                bin.clone(),
+                vid_url.clone(),
+                proxy_arg.clone(),
+                vec!["--cookies-from-browser".to_string(), browser.to_string()],
+            )
+            .await
+            {
+                return Ok(ResolvedStream {
+                    url,
+                    provider: "yt-dlp".to_string(),
+                    source_id: source_id.to_string(),
+                    title: title.to_string(),
+                    mime_type: "audio/mp4".to_string(),
+                    user_agent: None,
+                });
+            }
+        }
     }
 
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let snippet = stderr.lines().last().unwrap_or("failed").trim();
-    Err(snippet.chars().take(120).collect())
+    Err(first_err)
 }
 
 pub async fn resolve_audio_stream(
     client: &Client,
     source_id: &str,
     title: &str,
+    clean_query: &str,
     quality: &AudioQuality,
     proxy: &ProxyConfig,
 ) -> AppResult<ResolvedStream> {
-    // Engine 1: Direct YouTube InnerTube (Nov 2026 ANDROID_VR / ANDROID / IOS + visitorData)
+    let query = clean_search_query(if clean_query.trim().is_empty() { title } else { clean_query });
+
+    // Engine 1 (Spotube Lossless Architecture): Monochrome FLAC + HiFi-API mirrors (zero YouTube!)
+    let mono_err = match resolve_via_monochrome_and_hifi(client, &query, quality).await {
+        Ok(stream) => return Ok(stream),
+        Err(reason) => reason,
+    };
+
+    // Engine 2: JioSaavn 320kbps direct MP4/AAC (zero YouTube!)
+    if let Some(saavn_stream) = resolve_via_jiosaavn(client, &query, quality).await {
+        return Ok(saavn_stream);
+    }
+
+    // Engine 3: Direct YouTube InnerTube (music.youtube.com + www.youtube.com)
     let yt_err = match resolve_via_innertube(client, source_id, quality).await {
         Ok((stream_url, mime, ua)) => {
             return Ok(ResolvedStream {
@@ -826,18 +1272,13 @@ pub async fn resolve_audio_stream(
         Err(reason) => reason,
     };
 
-    // Engine 2: JioSaavn 320kbps direct MP4/AAC (immune to YouTube VPN bot checks!)
-    if let Some(saavn_stream) = resolve_via_jiosaavn(client, title, quality).await {
-        return Ok(saavn_stream);
-    }
-
-    // Engine 3: Silent auto-managed yt-dlp (downloads yt-dlp.exe automatically if needed, zero CMD windows)
+    // Engine 4: Silent auto-managed yt-dlp + auto browser cookie recovery
     let ytdlp_err = match resolve_via_ytdlp(client, source_id, title, proxy).await {
         Ok(stream) => return Ok(stream),
         Err(reason) => reason,
     };
 
-    // Engine 4: Piped API fallback
+    // Engine 5: Piped API fallback
     for base in PIPED_INSTANCES {
         let url = format!("{base}/streams/{source_id}");
         if let Ok(resp) = client.get(&url).timeout(Duration::from_secs(8)).send().await {
@@ -859,7 +1300,7 @@ pub async fn resolve_audio_stream(
     }
 
     Err(AppError::Spotify(format!(
-        "Audio stream failed (YouTube: {yt_err} | yt-dlp: {ytdlp_err}). Try another VPN server or Alternative Match."
+        "Audio stream failed (Lossless: {mono_err} | YouTube: {yt_err} | yt-dlp: {ytdlp_err}). Try another VPN server or Alternative Match."
     )))
 }
 
@@ -941,5 +1382,16 @@ mod tests {
         let (url, mime) = pick_best_innertube_audio(&sample, &AudioQuality::High).expect("audio");
         assert_eq!(url, "https://example.com/m4a");
         assert!(mime.contains("audio/mp4"));
+    }
+
+    #[test]
+    fn decodes_base64_manifest_json() {
+        let encoded = "eyJ1cmxzIjpbImh0dHBzOi8vZXhhbXBsZS5jb20vMC5mbGFjIl19";
+        let bytes = decode_base64(encoded).expect("valid base64");
+        let parsed: Value = serde_json::from_slice(&bytes).expect("valid json");
+        assert_eq!(
+            parsed.pointer("/urls/0").and_then(Value::as_str),
+            Some("https://example.com/0.flac")
+        );
     }
 }

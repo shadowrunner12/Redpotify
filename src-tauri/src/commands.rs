@@ -90,10 +90,12 @@ async fn stream_track_into_player(state: &AppState, track: &SpotifyTrack) -> App
         (best.source_id.clone(), best.title.clone())
     };
 
+    let clean_query = format!("{} {}", track.artists.join(" "), track.name);
     let resolved = resolve_audio_stream(
         &client,
         &source_id,
         &source_title,
+        &clean_query,
         &settings.audio_quality,
         &settings.proxy,
     )
@@ -105,7 +107,9 @@ async fn stream_track_into_player(state: &AppState, track: &SpotifyTrack) -> App
     // Cache audio stream to local temp cache for instant seeking & smooth playback
     let cache_dir = app_data_dir().join("stream_cache");
     std::fs::create_dir_all(&cache_dir)?;
-    let ext = if resolved.mime_type.contains("mpeg") {
+    let ext = if resolved.mime_type.contains("flac") {
+        "flac"
+    } else if resolved.mime_type.contains("mpeg") {
         "mp3"
     } else if resolved.mime_type.contains("webm") {
         "webm"
@@ -625,10 +629,12 @@ pub async fn download_track(
         (best.source_id.clone(), best.title.clone())
     };
 
+    let clean_query = format!("{} {}", track.artists.join(" "), track.name);
     let resolved = resolve_audio_stream(
         &client,
         &source_id,
         &source_title,
+        &clean_query,
         &settings.audio_quality,
         &settings.proxy,
     )
@@ -641,7 +647,9 @@ pub async fn download_track(
     };
     std::fs::create_dir_all(&download_dir)?;
 
-    let ext = if resolved.mime_type.contains("mpeg") {
+    let ext = if resolved.mime_type.contains("flac") {
+        "flac"
+    } else if resolved.mime_type.contains("mpeg") {
         "mp3"
     } else {
         "m4a"
