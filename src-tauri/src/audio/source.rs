@@ -804,7 +804,7 @@ async fn try_soundcloud_engine(
 
     let query = format!("{} {}", track.artists.join(" "), track.name);
     let search_url = format!(
-        "https://api-v2.soundcloud.com/search/tracks?q={}&client_id={}&limit=10",
+        "https://api-v2.soundcloud.com/search/tracks?q={}&client_id={}&limit=20",
         urlencoding::encode(query.trim()),
         urlencoding::encode(&cid)
     );
@@ -826,7 +826,11 @@ async fn try_soundcloud_engine(
 
     let target_dur = track.duration_ms / 1000;
     let mut scored: Vec<(i64, &Value)> = Vec::new();
-    for item in collection.iter().take(10) {
+    for item in collection.iter().take(20) {
+        let policy = item.get("policy").and_then(Value::as_str).unwrap_or("ALLOW");
+        if policy.eq_ignore_ascii_case("BLOCK") || policy.eq_ignore_ascii_case("SNIP") {
+            continue;
+        }
         let duration = item.get("duration").and_then(Value::as_u64).unwrap_or(0);
         let full_duration = item.get("full_duration").and_then(Value::as_u64).unwrap_or(duration);
         if full_duration > 45_000 && duration <= 35_000 {
@@ -840,8 +844,8 @@ async fn try_soundcloud_engine(
     }
     scored.sort_by(|a, b| b.0.cmp(&a.0));
 
-    let mut last_err = "no mp3/hls stream".to_string();
-    for (_, item) in scored.into_iter().take(5) {
+    let mut last_err = "no free mp3/hls stream".to_string();
+    for (_, item) in scored.into_iter().take(8) {
         let Some(transcodings) = item.pointer("/media/transcodings").and_then(Value::as_array) else {
             continue;
         };
@@ -895,7 +899,7 @@ async fn try_soundcloud_engine(
             )
         };
 
-        let Ok(r_resp) = client.get(&resolve_url).timeout(Duration::from_secs(8)).send().await else {
+        let Ok(r_resp) = client.get(&resolve_url).timeout(Duration::from_secs(8)).header("Origin", "https://soundcloud.com").header("Referer", "https://soundcloud.com/").send().await else {
             continue;
         };
         if !r_resp.status().is_success() {
@@ -934,7 +938,7 @@ async fn try_soundcloud_engine(
     Err(last_err)
 }
 
-/// Engine 3: JioSaavn 320kbps direct MP4/AAC (scored by title + artist + duration).
+/// Official JioSaavn Direct API (www.jiosaavn.com/api.php — no dead third-party wrappers, 320kbps AAC/M4A).
 async fn try_jiosaavn_engine(
     client: &Client,
     track: &SpotifyTrack,
@@ -943,33 +947,44 @@ async fn try_jiosaavn_engine(
     file_prefix: &str,
 ) -> Result<(ResolvedStream, PathBuf, u64), String> {
     let query = format!("{} {}", track.artists.join(" "), track.name);
-    let url = format!(
-        "https://saavn.dev/api/search/songs?query={}&limit=8",
+    let search_url = format!(
+        "https://www.jiosaavn.com/api.php?__call=search.getResults&_format=json&_marker=0&api_version=4&ctx=web6dot0&n=10&p=1&q={}",
         urlencoding::encode(query.trim())
     );
     let resp = client
-        .get(&url)
-        .timeout(Duration::from_secs(8))
+        .get(&search_url)
+        .timeout(Duration::from_secs(10))
         .header("Accept", "application/json")
+        .header("Referer", "https://www.jiosaavn.com/")
         .send()
         .await
         .map_err(|e| format!("net err: {e}"))?;
     if !resp.status().is_success() {
-        return Err(format!("HTTP {}", resp.status().as_u16()));
+        return Err(format!("search HTTP {}", resp.status().as_u16()));
     }
-    let json: Value = resp.json().await.map_err(|e| format!("json err: {e}"))?;
+    let text = resp.text().await.map_err(|e| format!("read err: {e}"))?;
+    let json: Value = serde_json::from_str(text.trim()).map_err(|e| format!("json err: {e}"))?;
     let results = json
-        .pointer("/data/results")
+        .get("results")
         .and_then(Value::as_array)
         .ok_or_else(|| "no results".to_string())?;
 
     let target_dur = track.duration_ms / 1000;
     let mut scored: Vec<(i64, &Value)> = Vec::new();
     for song in results {
-        let sname = song.get("name").and_then(Value::as_str).unwrap_or("");
-        let primary_artist = song.pointer("/artists/primary/0/name").and_then(Value::as_str).unwrap_or("");
+        let sname = song
+            .get("title")
+            .or_else(|| song.get("song"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let primary_artist = song
+            .pointer("/more_info/artistMap/primary_artists/0/name")
+            .or_else(|| song.get("subtitle"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
         let dur = song
-            .get("duration")
+            .pointer("/more_info/duration")
+            .or_else(|| song.get("duration"))
             .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
             .unwrap_or(0);
         if let Some(sc) = score_text_match(&track.name, &track.artists, target_dur, sname, primary_artist, dur) {
@@ -978,32 +993,77 @@ async fn try_jiosaavn_engine(
     }
     scored.sort_by(|a, b| b.0.cmp(&a.0));
 
-    let preferred = match quality {
-        AudioQuality::Low => "96kbps",
-        AudioQuality::Medium => "160kbps",
-        AudioQuality::High | AudioQuality::Lossless => "320kbps",
+    let preferred_bitrate = match quality {
+        AudioQuality::Low => "96",
+        AudioQuality::Medium => "160",
+        AudioQuality::High | AudioQuality::Lossless => "320",
     };
 
     let mut last_err = "no match".to_string();
-    for (_, song) in scored.into_iter().take(2) {
-        let Some(urls) = song.get("downloadUrl").and_then(Value::as_array) else {
-            continue;
-        };
-        let picked = urls
-            .iter()
-            .find(|u| u.get("quality").and_then(Value::as_str) == Some(preferred))
-            .or_else(|| urls.last());
-        let Some(stream_url) = picked
-            .and_then(|u| u.get("url").or_else(|| u.get("link")))
+    for (_, song) in scored.into_iter().take(3) {
+        let Some(enc_url) = song
+            .pointer("/more_info/encrypted_media_url")
+            .or_else(|| song.get("encrypted_media_url"))
             .and_then(Value::as_str)
-            .filter(|s| s.starts_with("http"))
+            .filter(|s| !s.is_empty())
         else {
             continue;
         };
+        let has_320 = song
+            .pointer("/more_info/320kbps")
+            .and_then(Value::as_str)
+            .map(|v| v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let bitrate = if preferred_bitrate == "320" && !has_320 {
+            "160"
+        } else {
+            preferred_bitrate
+        };
+
+        let token_url = format!(
+            "https://www.jiosaavn.com/api.php?__call=song.generateAuthToken&url={}&bitrate={}&api_version=4&_format=json&ctx=web6dot0&_marker=0",
+            urlencoding::encode(enc_url),
+            bitrate
+        );
+        let Ok(t_resp) = client
+            .get(&token_url)
+            .timeout(Duration::from_secs(10))
+            .header("Accept", "application/json")
+            .header("Referer", "https://www.jiosaavn.com/")
+            .send()
+            .await
+        else {
+            last_err = "auth token net err".to_string();
+            continue;
+        };
+        if !t_resp.status().is_success() {
+            last_err = format!("auth token HTTP {}", t_resp.status().as_u16());
+            continue;
+        }
+        let Ok(t_text) = t_resp.text().await else {
+            continue;
+        };
+        let Ok(t_json) = serde_json::from_str::<Value>(t_text.trim()) else {
+            continue;
+        };
+        let Some(auth_url) = t_json
+            .get("auth_url")
+            .and_then(Value::as_str)
+            .filter(|u| u.starts_with("http"))
+        else {
+            last_err = "no auth_url".to_string();
+            continue;
+        };
+
         let sid = song.get("id").and_then(Value::as_str).unwrap_or("saavn").to_string();
-        let sname = song.get("name").and_then(Value::as_str).unwrap_or(&track.name).to_string();
+        let sname = song
+            .get("title")
+            .or_else(|| song.get("song"))
+            .and_then(Value::as_str)
+            .unwrap_or(&track.name)
+            .to_string();
         let stream = ResolvedStream {
-            url: stream_url.to_string(),
+            url: auth_url.to_string(),
             provider: "jiosaavn".to_string(),
             source_id: sid.clone(),
             title: sname,
@@ -1826,22 +1886,22 @@ pub async fn download_verified_audio_to_dir(
     let _ = std::fs::create_dir_all(dest_dir);
     let mut errors: Vec<String> = Vec::new();
 
-    // 1. SoundCloud v2 (Progressive + HLS MP3 — fastest & immune to YouTube bot checks)
+    // 1. Official JioSaavn Direct API (320kbps AAC/M4A — direct official servers, zero YouTube)
+    match try_jiosaavn_engine(client, track, quality, dest_dir, file_prefix).await {
+        Ok(res) => return Ok(res),
+        Err(e) => errors.push(format!("JioSaavn: {e}")),
+    }
+
+    // 2. SoundCloud v2 (Progressive + HLS MP3 — great for Persian & indie tracks, zero YouTube)
     match try_soundcloud_engine(client, track, dest_dir, file_prefix).await {
         Ok(res) => return Ok(res),
         Err(e) => errors.push(format!("SoundCloud: {e}")),
     }
 
-    // 2. HiFi-API manifest mirrors (real CDN AAC/FLAC, zero YouTube)
+    // 3. HiFi-API manifest mirrors (real CDN AAC/FLAC, zero YouTube)
     match try_hifi_engine(client, track, quality, dest_dir, file_prefix).await {
         Ok(res) => return Ok(res),
         Err(e) => errors.push(format!("HiFi: {e}")),
-    }
-
-    // 3. JioSaavn 320kbps direct MP4/AAC (zero YouTube)
-    match try_jiosaavn_engine(client, track, quality, dest_dir, file_prefix).await {
-        Ok(res) => return Ok(res),
-        Err(e) => errors.push(format!("JioSaavn: {e}")),
     }
 
     // 4. YouTube InnerTube (music.youtube.com + www.youtube.com, prefers AAC/M4A)
@@ -1934,14 +1994,14 @@ pub async fn run_audio_diagnostics(
         Ok((s, p, sz)) => {
             let _ = std::fs::remove_file(p);
             results.push(EngineDiagnostic {
-                engine: "JioSaavn".to_string(),
+                engine: "JioSaavn (Official API)".to_string(),
                 ok: true,
                 latency_ms: t0.elapsed().as_millis() as u64,
                 detail: format!("OK · {} · {:.1} MB", s.mime_type, sz as f64 / 1_048_576.0),
             });
         }
         Err(e) => results.push(EngineDiagnostic {
-            engine: "JioSaavn".to_string(),
+            engine: "JioSaavn (Official API)".to_string(),
             ok: false,
             latency_ms: t0.elapsed().as_millis() as u64,
             detail: e,
