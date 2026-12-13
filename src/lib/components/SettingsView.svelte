@@ -1,7 +1,7 @@
 <script lang="ts">
-  import { CheckCircle2, AlertCircle, Save, Trash2, Wifi, Sliders, DownloadCloud, RefreshCw } from 'lucide-svelte';
-  import type { AppInfo, AppSettings, CacheStats, ProxyTestResult, UpdateInfo } from '../types';
-  import { checkForUpdates, clearCache, installUpdate, saveSettings, testProxyConnection } from '../api';
+  import { CheckCircle2, AlertCircle, Save, Trash2, Wifi, Sliders, DownloadCloud, RefreshCw, Activity } from 'lucide-svelte';
+  import type { AppInfo, AppSettings, CacheStats, EngineDiagnostic, ProxyTestResult, UpdateInfo } from '../types';
+  import { checkForUpdates, clearCache, clearStreamCache, diagnoseAudioEngines, installUpdate, saveSettings, testProxyConnection } from '../api';
 
   interface Props {
     settings: AppSettings;
@@ -35,6 +35,9 @@
   let installingUpdate = $state(false);
   let updateInfo: UpdateInfo | null = $state(null);
   let updateError = $state('');
+  let runningDiag = $state(false);
+  let diagResults: EngineDiagnostic[] = $state([]);
+  let streamCacheMessage = $state('');
 
   $effect(() => {
     draft = JSON.parse(JSON.stringify(settings));
@@ -119,6 +122,23 @@
   async function handleClearCache() {
     await clearCache();
     onCacheCleared();
+  }
+
+  async function handleClearStreamCache() {
+    const count = await clearStreamCache();
+    streamCacheMessage = `Cleared ${count} cached audio file(s).`;
+  }
+
+  async function handleRunDiagnostics() {
+    runningDiag = true;
+    diagResults = [];
+    try {
+      const updated = await saveSettings(draft);
+      onSettingsUpdated(updated);
+      diagResults = await diagnoseAudioEngines();
+    } finally {
+      runningDiag = false;
+    }
   }
 </script>
 
@@ -432,6 +452,46 @@
     {/if}
   </section>
 
+  <!-- Audio Engine Diagnostics -->
+  <section class="rounded-xl bg-rp-surface border border-rp-border p-5 space-y-4">
+    <div class="flex items-center justify-between gap-2">
+      <div class="flex items-center gap-2">
+        <Activity class="w-5 h-5 text-rp-red" />
+        <h2 class="text-base font-bold text-white">Audio Sources Diagnostics</h2>
+      </div>
+      <button
+        type="button"
+        onclick={handleRunDiagnostics}
+        disabled={runningDiag}
+        class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-rp-red hover:bg-rp-redHover disabled:opacity-60 text-xs font-semibold text-white"
+      >
+        <RefreshCw class="w-3.5 h-3.5 {runningDiag ? 'animate-spin' : ''}" />
+        {runningDiag ? 'Testing Engines...' : 'Run Audio Diagnostics'}
+      </button>
+    </div>
+    <p class="text-xs text-rp-muted">
+      Tests each audio engine separately over your current proxy/VPN to see which sources can stream verified audio.
+    </p>
+    {#if diagResults.length > 0}
+      <div class="space-y-2">
+        {#each diagResults as res}
+          <div class="rounded-lg px-3 py-2 border text-xs flex items-center justify-between gap-3 {res.ok ? 'bg-emerald-950/30 border-emerald-700/50 text-emerald-200' : 'bg-red-950/40 border-rp-red/50 text-red-200'}">
+            <div class="flex items-center gap-2 min-w-0">
+              {#if res.ok}
+                <CheckCircle2 class="w-4 h-4 shrink-0 text-emerald-400" />
+              {:else}
+                <AlertCircle class="w-4 h-4 shrink-0 text-rp-red" />
+              {/if}
+              <span class="font-semibold text-white">{res.engine}</span>
+              <span class="opacity-85 truncate">{res.detail}</span>
+            </div>
+            <span class="font-mono opacity-75 shrink-0">{res.latency_ms} ms</span>
+          </div>
+        {/each}
+      </div>
+    {/if}
+  </section>
+
   <!-- Storage & App Info -->
   <section class="rounded-xl bg-rp-surface border border-rp-border p-5 flex flex-wrap items-center justify-between gap-4">
     <div class="text-xs text-rp-muted space-y-1">
@@ -441,13 +501,26 @@
       {/if}
       <div>Cached Tracks: {cacheStats.cached_tracks} · DB: {(cacheStats.db_size_bytes / 1024).toFixed(1)} KB</div>
     </div>
-    <button
-      type="button"
-      onclick={handleClearCache}
-      class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-rp-base hover:bg-rp-surfaceHover border border-rp-border text-xs font-semibold text-white"
-    >
-      <Trash2 class="w-4 h-4 text-rp-red" />
-      Clear Metadata Cache
-    </button>
+    <div class="flex flex-wrap items-center gap-2">
+      <button
+        type="button"
+        onclick={handleClearStreamCache}
+        class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-rp-base hover:bg-rp-surfaceHover border border-rp-border text-xs font-semibold text-white"
+      >
+        <Trash2 class="w-4 h-4 text-rp-red" />
+        Clear Stream Cache
+      </button>
+      <button
+        type="button"
+        onclick={handleClearCache}
+        class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-rp-base hover:bg-rp-surfaceHover border border-rp-border text-xs font-semibold text-white"
+      >
+        <Trash2 class="w-4 h-4 text-rp-red" />
+        Clear Metadata Cache
+      </button>
+    </div>
+    {#if streamCacheMessage}
+      <div class="w-full text-xs text-emerald-300">{streamCacheMessage}</div>
+    {/if}
   </section>
 </div>

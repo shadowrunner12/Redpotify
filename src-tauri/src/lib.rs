@@ -59,6 +59,7 @@ fn persist_window_state(app: &tauri::AppHandle, window: &tauri::Window) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    crate::audio::source::cleanup_corrupt_stream_cache();
     let db_path = app_data_dir().join("redpotify.db");
     let db = Database::open(&db_path).expect("failed to initialize Redpotify SQLite database");
 
@@ -209,6 +210,9 @@ pub fn run() {
             commands::downloads_open_folder,
             commands::check_for_updates,
             commands::install_update,
+            commands::clear_stream_cache,
+            commands::diagnose_audio_engines,
+            commands::spotify_get_cached_home,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Redpotify");

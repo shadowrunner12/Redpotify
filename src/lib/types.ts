@@ -172,3 +172,10 @@ export interface UpdateInfo {
 }
 
 export type NavTab = 'home' | 'search' | 'library' | 'playlist' | 'lyrics' | 'downloads' | 'settings';
+
+export interface EngineDiagnostic {
+  engine: string;
+  ok: boolean;
+  latency_ms: number;
+  detail: string;
+}

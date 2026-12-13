@@ -41,6 +41,7 @@
     queueSetShuffle,
     spotifyAuthStatus,
     spotifyGetHome,
+    spotifyGetCachedHome,
     spotifyGetLikedSongs,
     spotifyGetPlaylists,
     spotifyGetPlaylistTracks,
@@ -247,6 +248,14 @@
   }
 
   async function syncSpotifyHomeAndPlaylists() {
+    try {
+      const cached = await spotifyGetCachedHome();
+      if (cached.length > 0 && homeSections.length === 0) {
+        homeSections = cached;
+      }
+    } catch {
+      // ignore cache read error
+    }
     if (!auth.logged_in) return;
     homeLoading = true;
     homeError = '';

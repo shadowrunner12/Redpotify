@@ -21,9 +21,15 @@ pub enum ProxyTarget {
 
 pub fn build_http_client(cfg: &ProxyConfig, target: ProxyTarget) -> AppResult<Client> {
     let mut builder = Client::builder()
-        .timeout(Duration::from_secs(20))
         .connect_timeout(Duration::from_secs(12))
+        .read_timeout(Duration::from_secs(30))
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
+
+    // Only apply a total-request timeout for fast Spotify metadata calls;
+    // AudioSource downloads rely on connect_timeout + read_timeout so large files over VPN never abort mid-stream.
+    if target == ProxyTarget::Spotify {
+        builder = builder.timeout(Duration::from_secs(20));
+    }
 
     match cfg.mode {
         ProxyMode::None => {
@@ -65,7 +71,6 @@ pub async fn test_connection(cfg: &ProxyConfig, target_url: &str) -> ProxyTestRe
         }
     };
 
-    // Hard 20-second ceiling at the async runtime level so DNS/SOCKS stalls never hang.
     let timed = tokio::time::timeout(
         Duration::from_secs(20),
         client.get(target_url).timeout(Duration::from_secs(20)).send(),

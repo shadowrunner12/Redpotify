@@ -17,6 +17,7 @@ import type {
   LyricsData,
   OfflineDownload,
   UpdateInfo,
+  EngineDiagnostic,
 } from './types';
 
 function isTauriRuntime(): boolean {
@@ -322,4 +323,19 @@ export async function checkForUpdates(): Promise<UpdateInfo> {
 export async function installUpdate(downloadUrl: string, assetName: string): Promise<void> {
   if (!isTauriRuntime()) return;
   return invoke<void>('install_update', { downloadUrl, assetName });
+}
+
+export async function clearStreamCache(): Promise<number> {
+  if (!isTauriRuntime()) return 0;
+  return invoke<number>('clear_stream_cache');
+}
+
+export async function diagnoseAudioEngines(): Promise<EngineDiagnostic[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<EngineDiagnostic[]>('diagnose_audio_engines');
+}
+
+export async function spotifyGetCachedHome(): Promise<HomeSection[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<HomeSection[]>('spotify_get_cached_home');
 }
