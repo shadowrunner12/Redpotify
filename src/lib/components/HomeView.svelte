@@ -30,15 +30,22 @@
 <div class="space-y-8 pb-8">
   <!-- Header Banner -->
   <div class="rounded-xl bg-gradient-to-r from-rp-red/30 via-rp-surface to-rp-surface border border-rp-red/30 p-5 flex flex-wrap items-center justify-between gap-4">
-    <div>
-      <h1 class="text-2xl font-bold text-white">
-        {auth.logged_in ? `Welcome back, ${auth.display_name ?? 'Listener'}` : 'Welcome to Redpotify'}
-      </h1>
-      <p class="text-sm text-rp-muted mt-1">
-        {auth.logged_in
-          ? 'Your Spotify Home feed, playlists, and Liked Songs are synced.'
-          : 'Connect your free Spotify account to sync playlists, Liked Songs, and your Home feed.'}
-      </p>
+    <div class="flex items-center gap-3.5 min-w-0">
+      {#if auth.logged_in && auth.avatar_url}
+        <img src={auth.avatar_url} alt={auth.display_name ?? 'Account'} class="w-12 h-12 rounded-full object-cover border-2 border-rp-red shrink-0" />
+      {/if}
+      <div class="min-w-0">
+        <h1 class="text-2xl font-bold text-white truncate">
+          {auth.logged_in ? `Welcome back, ${auth.display_name ?? auth.user_id ?? 'Listener'}` : 'Welcome to Redpotify'}
+        </h1>
+        <p class="text-sm text-rp-muted mt-1">
+          {#if auth.logged_in}
+            {auth.user_id ? `Signed in as @${auth.user_id} · ` : ''}Your Spotify Home feed, playlists, and Liked Songs are synced.
+          {:else}
+            Connect your free Spotify account to sync playlists, Liked Songs, and your Home feed.
+          {/if}
+        </p>
+      </div>
     </div>
 
     <div class="flex flex-wrap items-center gap-2">

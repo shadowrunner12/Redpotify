@@ -39,11 +39,21 @@
   <!-- Brand + Account -->
   <div class="bg-rp-base rounded-lg px-3.5 py-3 flex items-center justify-between gap-2">
     <div class="flex items-center gap-2.5 min-w-0">
-      <img src="/logo.svg" alt="Redpotify" class="w-8 h-8 shrink-0" />
+      {#if auth.logged_in && auth.avatar_url}
+        <img src={auth.avatar_url} alt={auth.display_name ?? 'Profile'} class="w-9 h-9 rounded-full object-cover border border-rp-red/60 shrink-0" />
+      {:else}
+        <img src="/logo.svg" alt="Redpotify" class="w-8 h-8 shrink-0" />
+      {/if}
       <div class="min-w-0 leading-tight">
-        <div class="font-bold text-base tracking-tight text-white truncate">Redpotify</div>
+        <div class="font-bold text-sm tracking-tight text-white truncate">
+          {auth.logged_in ? (auth.display_name ?? auth.user_id ?? 'Spotify Account') : 'Redpotify'}
+        </div>
         <div class="text-[11px] text-rp-muted truncate">
-          {auth.logged_in ? (auth.display_name ?? 'Connected') : 'Not connected'}
+          {#if auth.logged_in}
+            {auth.user_id ? `@${auth.user_id}` : 'Spotify Connected'}
+          {:else}
+            Not connected
+          {/if}
         </div>
       </div>
     </div>

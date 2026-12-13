@@ -13,16 +13,48 @@ pub mod updater;
 use crate::audio::player::AudioPlayer;
 use crate::audio::queue::PlaybackQueue;
 use crate::config::app_data_dir;
-use crate::db::Database;
+use crate::db::{Database, WindowState};
 use std::sync::Mutex;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{Manager, WindowEvent};
+use tauri::{Manager, PhysicalPosition, PhysicalSize, Position, Size, WindowEvent};
 
 pub struct AppState {
     pub db: Database,
     pub player: AudioPlayer,
     pub queue: Mutex<PlaybackQueue>,
+}
+
+fn persist_window_state(app: &tauri::AppHandle, window: &tauri::Window) {
+    if window.is_minimized().unwrap_or(false) {
+        return;
+    }
+    let state = app.state::<AppState>();
+    let maximized = window.is_maximized().unwrap_or(false);
+    let mut ws = state.db.load_window_state().unwrap_or(WindowState {
+        width: 1220,
+        height: 780,
+        x: None,
+        y: None,
+        maximized: false,
+    });
+    ws.maximized = maximized;
+
+    if !maximized {
+        if let Ok(sz) = window.inner_size() {
+            if sz.width >= 760 && sz.height >= 500 {
+                ws.width = sz.width;
+                ws.height = sz.height;
+            }
+        }
+        if let Ok(pos) = window.outer_position() {
+            if pos.x > -3000 && pos.y > -3000 && pos.x < 10000 && pos.y < 10000 {
+                ws.x = Some(pos.x);
+                ws.y = Some(pos.y);
+            }
+        }
+    }
+    let _ = state.db.save_window_state(&ws);
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -37,6 +69,26 @@ pub fn run() {
             queue: Mutex::new(PlaybackQueue::default()),
         })
         .setup(|app| {
+            // Restore saved window size, position, and maximized state from SQLite
+            if let Some(main_win) = app.get_webview_window("main") {
+                let state = app.state::<AppState>();
+                if let Some(ws) = state.db.load_window_state() {
+                    if ws.width >= 760 && ws.height >= 500 {
+                        let _ = main_win
+                            .set_size(Size::Physical(PhysicalSize::new(ws.width, ws.height)));
+                    }
+                    if let (Some(x), Some(y)) = (ws.x, ws.y) {
+                        if x > -3000 && y > -3000 && x < 10000 && y < 10000 {
+                            let _ = main_win
+                                .set_position(Position::Physical(PhysicalPosition::new(x, y)));
+                        }
+                    }
+                    if ws.maximized {
+                        let _ = main_win.maximize();
+                    }
+                }
+            }
+
             let show_item = MenuItem::with_id(app, "show", "Show Redpotify", true, None::<&str>)?;
             let toggle_item =
                 MenuItem::with_id(app, "play_pause", "Play / Pause", true, None::<&str>)?;
@@ -64,6 +116,9 @@ pub fn run() {
                         }
                     }
                     "quit" => {
+                        if let Some(win) = app.get_webview_window("main") {
+                            persist_window_state(app, win.as_ref().window());
+                        }
                         app.exit(0);
                     }
                     _ => {}
@@ -93,18 +148,25 @@ pub fn run() {
             if window.label() != "main" {
                 return;
             }
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                let minimize = window
-                    .app_handle()
-                    .state::<AppState>()
-                    .db
-                    .load_settings()
-                    .map(|s| s.minimize_to_tray)
-                    .unwrap_or(false);
-                if minimize {
-                    api.prevent_close();
-                    let _ = window.hide();
+            match event {
+                WindowEvent::Resized(_) | WindowEvent::Moved(_) => {
+                    persist_window_state(window.app_handle(), window);
                 }
+                WindowEvent::CloseRequested { api, .. } => {
+                    persist_window_state(window.app_handle(), window);
+                    let minimize = window
+                        .app_handle()
+                        .state::<AppState>()
+                        .db
+                        .load_settings()
+                        .map(|s| s.minimize_to_tray)
+                        .unwrap_or(false);
+                    if minimize {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                }
+                _ => {}
             }
         })
         .invoke_handler(tauri::generate_handler![

@@ -5,13 +5,24 @@ use crate::spotify::models::{
 };
 use reqwest::{Client, Method, Response};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::sync::RwLock;
 
 const WEB_API_BASE: &str = "https://api.spotify.com/v1";
+const PATHFINDER_V2_URL: &str = "https://api-partner.spotify.com/pathfinder/v2/query";
 const WEB_PLAYER_CLIENT_ID: &str = "d8a5ed958d274c2e8ee717e6a4b0971d";
 const WEB_PLAYER_CLIENT_VERSION: &str = "1.2.60.0";
+
+const TRACKED_OPS: &[&str] = &[
+    "profileAttributes",
+    "libraryV3",
+    "fetchLibraryTracks",
+    "fetchPlaylist",
+    "searchDesktop",
+    "home",
+];
 
 #[derive(Clone)]
 struct CachedClientToken {
@@ -19,14 +30,168 @@ struct CachedClientToken {
     expires_at_secs: u64,
 }
 
+#[derive(Clone)]
+struct CachedHashes {
+    fetched_at_secs: u64,
+    hashes: HashMap<String, String>,
+}
+
 static CLIENT_TOKEN_CACHE: OnceLock<RwLock<Option<CachedClientToken>>> = OnceLock::new();
+static PATHFINDER_HASH_CACHE: OnceLock<RwLock<Option<CachedHashes>>> = OnceLock::new();
 
 fn client_token_cache() -> &'static RwLock<Option<CachedClientToken>> {
     CLIENT_TOKEN_CACHE.get_or_init(|| RwLock::new(None))
 }
 
+fn pathfinder_hash_cache() -> &'static RwLock<Option<CachedHashes>> {
+    PATHFINDER_HASH_CACHE.get_or_init(|| RwLock::new(None))
+}
+
+fn default_fallback_hashes() -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    map.insert(
+        "fetchPlaylist".to_string(),
+        "7982b11e21535cd2594badc40030b745671b61a1fa66766e569d45e6364f3422".to_string(),
+    );
+    map.insert(
+        "libraryV3".to_string(),
+        "e25e473b160efdd4ababa7d98aa909ce0e5ab9c49c81f6d040da077a09e34ab3".to_string(),
+    );
+    map.insert(
+        "profileAttributes".to_string(),
+        "53bcb064f6cd18c23f752bc324a791194d20df612d8e1239c735144ab0399ced".to_string(),
+    );
+    map.insert(
+        "fetchLibraryTracks".to_string(),
+        "087278b20b743578a6262c2b0b4bcd20d879c503cc359a2285baf083ef944240".to_string(),
+    );
+    map.insert(
+        "searchDesktop".to_string(),
+        "fcad5a3e0d5af727fb76966f06971c19cfa2275e6ff7671196753e008611873c".to_string(),
+    );
+    map
+}
+
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Extract Pathfinder persisted-query SHA-256 hashes from Spotify Web Player JS bundle text.
+fn extract_hashes_from_js(js: &str, out: &mut HashMap<String, String>) {
+    for &op in TRACKED_OPS {
+        if out.contains_key(op) {
+            continue;
+        }
+        let needle = format!("\"{op}\"");
+        let mut search_from = 0usize;
+        while let Some(rel_idx) = js[search_from..].find(&needle) {
+            let abs_idx = search_from + rel_idx + needle.len();
+            let window_end = (abs_idx + 140).min(js.len());
+            let slice = &js[abs_idx..window_end];
+
+            // Scan quoted 64-char hex literals in the nearby window
+            let mut cursor = 0usize;
+            let mut found = false;
+            while let Some(q1) = slice[cursor..].find('"') {
+                let start = cursor + q1 + 1;
+                if start + 64 <= slice.len() {
+                    let candidate = &slice[start..start + 64];
+                    if is_sha256_hex(candidate)
+                        && slice.as_bytes().get(start + 64) == Some(&b'"')
+                    {
+                        out.insert(op.to_string(), candidate.to_string());
+                        found = true;
+                        break;
+                    }
+                }
+                cursor = start;
+            }
+            if found {
+                break;
+            }
+            search_from = abs_idx;
+        }
+    }
+}
+
+/// Extract Spotify Web Player JS bundle URLs from open.spotify.com HTML.
+fn extract_web_player_script_urls(html: &str) -> Vec<String> {
+    let mut urls = Vec::new();
+    let mut pos = 0usize;
+    while let Some(idx) = html[pos..].find("https://open.spotifycdn.com/cdn/build/web-player/") {
+        let start = pos + idx;
+        let rest = &html[start..];
+        let end = rest
+            .find(['"', '\'', ' ', '>', '<'])
+            .unwrap_or(rest.len());
+        let url = &rest[..end];
+        if url.ends_with(".js") && !urls.iter().any(|u| u == url) {
+            urls.push(url.to_string());
+        }
+        pos = start + end;
+    }
+    urls.truncate(8);
+    urls
+}
+
+/// Resolve current Pathfinder v2 SHA-256 hashes from open.spotify.com bundles (cached 6 hours).
+async fn resolve_pathfinder_hashes(client: &Client) -> HashMap<String, String> {
+    let now_secs = chrono::Utc::now().timestamp().max(0) as u64;
+    {
+        let guard = pathfinder_hash_cache().read().await;
+        if let Some(cached) = guard
+            .as_ref()
+            .filter(|c| now_secs.saturating_sub(c.fetched_at_secs) < 21_600)
+        {
+            return cached.hashes.clone();
+        }
+    }
+
+    let mut resolved = HashMap::new();
+    if let Ok(resp) = client
+        .get("https://open.spotify.com/")
+        .timeout(Duration::from_secs(10))
+        .header("Accept", "text/html,application/xhtml+xml")
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(html) = resp.text().await {
+                let script_urls = extract_web_player_script_urls(&html);
+                for js_url in script_urls {
+                    if resolved.len() >= TRACKED_OPS.len() {
+                        break;
+                    }
+                    if let Ok(js_resp) = client
+                        .get(&js_url)
+                        .timeout(Duration::from_secs(10))
+                        .send()
+                        .await
+                    {
+                        if js_resp.status().is_success() {
+                            if let Ok(js_text) = js_resp.text().await {
+                                extract_hashes_from_js(&js_text, &mut resolved);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for (k, v) in default_fallback_hashes() {
+        resolved.entry(k).or_insert(v);
+    }
+
+    let mut guard = pathfinder_hash_cache().write().await;
+    *guard = Some(CachedHashes {
+        fetched_at_secs: now_secs,
+        hashes: resolved.clone(),
+    });
+    resolved
+}
+
 /// Fetch and cache Spotify's Web Player `client-token` from clienttoken.spotify.com.
-/// Required by api.spotify.com and api-partner.spotify.com to avoid HTTP 429 rate-limits.
 async fn get_client_token(client: &Client) -> Option<String> {
     let now_secs = chrono::Utc::now().timestamp().max(0) as u64;
     {
@@ -88,9 +253,63 @@ async fn get_client_token(client: &Client) -> Option<String> {
     Some(token)
 }
 
-/// Centralized Spotify API request helper:
-/// - Attaches Web Player headers + `client-token`
-/// - Automatically respects `HTTP 429` + `Retry-After` (up to 2 retries)
+/// Execute a Spotify Web Player Pathfinder v2 GraphQL query (bypasses api.spotify.com/v1 429 limits).
+async fn pathfinder_query(
+    client: &Client,
+    token: &str,
+    operation_name: &str,
+    variables: Value,
+    override_hash: Option<&str>,
+) -> Option<Value> {
+    let hash = if let Some(h) = override_hash.filter(|s| is_sha256_hex(s)) {
+        h.to_string()
+    } else {
+        let hashes = resolve_pathfinder_hashes(client).await;
+        hashes.get(operation_name)?.clone()
+    };
+
+    let client_token = get_client_token(client).await;
+    let body = serde_json::json!({
+        "operationName": operation_name,
+        "variables": variables,
+        "extensions": {
+            "persistedQuery": {
+                "version": 1,
+                "sha256Hash": hash
+            }
+        }
+    });
+
+    let mut req = client
+        .post(PATHFINDER_V2_URL)
+        .timeout(Duration::from_secs(15))
+        .bearer_auth(token)
+        .header("Accept", "application/json")
+        .header("Content-Type", "application/json")
+        .header("Origin", "https://open.spotify.com")
+        .header("Referer", "https://open.spotify.com/")
+        .header("app-platform", "WebPlayer")
+        .header("spotify-app-version", WEB_PLAYER_CLIENT_VERSION)
+        .json(&body);
+
+    if let Some(ref ct) = client_token {
+        req = req.header("client-token", ct);
+    }
+
+    let resp = req.send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+
+    let json: Value = resp.json().await.ok()?;
+    if json.get("data").is_some() {
+        Some(json)
+    } else {
+        None
+    }
+}
+
+/// Legacy Web API request helper (used only as secondary fallback when Pathfinder doesn't cover an action).
 async fn spotify_send(
     client: &Client,
     method: Method,
@@ -100,7 +319,7 @@ async fn spotify_send(
 ) -> AppResult<Response> {
     let client_token = get_client_token(client).await;
 
-    for attempt in 0..3u8 {
+    for attempt in 0..2u8 {
         let mut req = client
             .request(method.clone(), url)
             .bearer_auth(token)
@@ -118,14 +337,14 @@ async fn spotify_send(
         }
 
         let resp = req.send().await?;
-        if resp.status().as_u16() == 429 && attempt < 2 {
+        if resp.status().as_u16() == 429 && attempt == 0 {
             let wait_secs = resp
                 .headers()
                 .get("retry-after")
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.trim().parse::<u64>().ok())
-                .unwrap_or(2 * u64::from(attempt + 1))
-                .clamp(1, 6);
+                .unwrap_or(2)
+                .clamp(1, 4);
             tokio::time::sleep(Duration::from_secs(wait_secs)).await;
             continue;
         }
@@ -133,8 +352,7 @@ async fn spotify_send(
     }
 
     Err(AppError::Spotify(
-        "Spotify rate limit (HTTP 429). Please wait a few seconds or switch VPN server."
-            .to_string(),
+        "Spotify rate limit (HTTP 429). Please try again in a moment.".to_string(),
     ))
 }
 
@@ -147,20 +365,147 @@ fn format_api_error(context: &str, resp: &Response) -> AppError {
             .and_then(|v| v.to_str().ok())
             .map(|s| format!(" (retry in {s}s)"))
             .unwrap_or_default();
-        AppError::Spotify(format!(
-            "{context} — Spotify rate limit HTTP 429{retry}. Wait a moment or try another VPN server."
-        ))
+        AppError::Spotify(format!("{context} — Spotify rate limit HTTP 429{retry}."))
     } else {
         AppError::Spotify(format!("{context} (HTTP {code})"))
     }
+}
+
+fn id_from_uri(uri: &str) -> String {
+    uri.rsplit(':').next().unwrap_or("").to_string()
+}
+
+/// Parse a Pathfinder v2 track object (`data` node from fetchPlaylist, fetchLibraryTracks, or searchDesktop).
+fn parse_pathfinder_track(data: &Value, is_liked: bool) -> Option<SpotifyTrack> {
+    let uri = data.get("uri").and_then(Value::as_str)?;
+    if !uri.contains(":track:") {
+        return None;
+    }
+    let id = id_from_uri(uri);
+    if id.is_empty() {
+        return None;
+    }
+    let name = data.get("name")?.as_str()?.to_string();
+    let artists = data
+        .pointer("/artists/items")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|a| {
+                    a.pointer("/profile/name")
+                        .or_else(|| a.get("name"))
+                        .and_then(Value::as_str)
+                        .map(String::from)
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let album_name = data
+        .pointer("/albumOfTrack/name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let cover_url = data
+        .pointer("/albumOfTrack/coverArt/sources/0/url")
+        .and_then(Value::as_str)
+        .map(String::from);
+    let duration_ms = data
+        .pointer("/trackDuration/totalMilliseconds")
+        .or_else(|| data.pointer("/duration/totalMilliseconds"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+
+    Some(SpotifyTrack {
+        id,
+        name,
+        artists,
+        album_name,
+        duration_ms,
+        cover_url,
+        is_liked,
+    })
+}
+
+/// Parse a Pathfinder v2 playlist object (`data` node from libraryV3 or searchDesktop).
+fn parse_pathfinder_playlist(data: &Value) -> Option<SpotifyPlaylist> {
+    let uri = data.get("uri").and_then(Value::as_str)?;
+    if !uri.contains(":playlist:") {
+        return None;
+    }
+    let id = id_from_uri(uri);
+    if id.is_empty() {
+        return None;
+    }
+    let name = data.get("name")?.as_str()?.to_string();
+    let description = data
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let owner = data
+        .pointer("/ownerV2/data/name")
+        .or_else(|| data.pointer("/ownerV2/data/username"))
+        .and_then(Value::as_str)
+        .unwrap_or("Spotify")
+        .to_string();
+    let track_count = data
+        .pointer("/content/totalCount")
+        .or_else(|| data.get("totalCount"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cover_url = data
+        .pointer("/images/items/0/sources/0/url")
+        .or_else(|| data.pointer("/coverArt/sources/0/url"))
+        .and_then(Value::as_str)
+        .map(String::from);
+
+    Some(SpotifyPlaylist {
+        id,
+        name,
+        description,
+        owner,
+        track_count,
+        cover_url,
+    })
 }
 
 pub async fn fetch_profile(
     client: &Client,
     token: &str,
 ) -> AppResult<(Option<String>, Option<String>, Option<String>)> {
-    let resp = spotify_send(client, Method::GET, &format!("{WEB_API_BASE}/me"), token, false).await?;
+    // Primary: Pathfinder v2 `profileAttributes` (no api.spotify.com/v1 429!)
+    if let Some(json) = pathfinder_query(
+        client,
+        token,
+        "profileAttributes",
+        serde_json::json!({}),
+        None,
+    )
+    .await
+    {
+        if let Some(profile) = json.pointer("/data/me/profile") {
+            let username = profile
+                .get("username")
+                .and_then(Value::as_str)
+                .map(String::from);
+            let display_name = profile
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .or_else(|| username.clone());
+            let avatar_url = profile
+                .pointer("/avatar/sources/0/url")
+                .and_then(Value::as_str)
+                .map(String::from);
+            if display_name.is_some() || username.is_some() {
+                return Ok((username, display_name, avatar_url));
+            }
+        }
+    }
 
+    // Fallback: Web API /v1/me
+    let resp = spotify_send(client, Method::GET, &format!("{WEB_API_BASE}/me"), token, false).await?;
     if !resp.status().is_success() {
         return Err(format_api_error("Failed to load profile", &resp));
     }
@@ -262,9 +607,35 @@ pub async fn fetch_user_playlists(
     client: &Client,
     token: &str,
 ) -> AppResult<Vec<SpotifyPlaylist>> {
+    // Primary: Pathfinder v2 `libraryV3` (no api.spotify.com/v1 429!)
+    let vars = serde_json::json!({
+        "filters": ["Playlists"],
+        "order": null,
+        "textFilter": "",
+        "features": ["LIKED_SONGS", "YOUR_EPISODES_V2", "PRERELEASES", "EVENTS"],
+        "limit": 50,
+        "offset": 0,
+        "flatten": false,
+        "expandedFolders": [],
+        "folderUri": null,
+        "includeFoldersWhenFlattening": true
+    });
+    if let Some(json) = pathfinder_query(client, token, "libraryV3", vars, None).await {
+        if let Some(items) = json
+            .pointer("/data/me/libraryV3/items")
+            .and_then(Value::as_array)
+        {
+            let playlists: Vec<SpotifyPlaylist> = items
+                .iter()
+                .filter_map(|entry| entry.pointer("/item/data").and_then(parse_pathfinder_playlist))
+                .collect();
+            return Ok(playlists);
+        }
+    }
+
+    // Fallback: Web API /v1/me/playlists
     let url = format!("{WEB_API_BASE}/me/playlists?limit=50");
     let resp = spotify_send(client, Method::GET, &url, token, false).await?;
-
     if !resp.status().is_success() {
         return Err(format_api_error("Failed to load playlists", &resp));
     }
@@ -285,9 +656,31 @@ pub async fn fetch_liked_songs(
     offset: u32,
     limit: u32,
 ) -> AppResult<Vec<SpotifyTrack>> {
+    // Primary: Pathfinder v2 `fetchLibraryTracks`
+    let vars = serde_json::json!({
+        "offset": offset,
+        "limit": limit
+    });
+    if let Some(json) = pathfinder_query(client, token, "fetchLibraryTracks", vars, None).await {
+        if let Some(items) = json
+            .pointer("/data/me/library/tracks/items")
+            .and_then(Value::as_array)
+        {
+            let tracks: Vec<SpotifyTrack> = items
+                .iter()
+                .filter_map(|entry| {
+                    entry
+                        .pointer("/track/data")
+                        .and_then(|d| parse_pathfinder_track(d, true))
+                })
+                .collect();
+            return Ok(tracks);
+        }
+    }
+
+    // Fallback: Web API /v1/me/tracks
     let url = format!("{WEB_API_BASE}/me/tracks?offset={offset}&limit={limit}");
     let resp = spotify_send(client, Method::GET, &url, token, false).await?;
-
     if !resp.status().is_success() {
         return Err(format_api_error("Failed to load Liked Songs", &resp));
     }
@@ -312,15 +705,39 @@ pub async fn fetch_playlist_tracks(
     token: &str,
     playlist_id: &str,
 ) -> AppResult<Vec<SpotifyTrack>> {
+    // Primary: Pathfinder v2 `fetchPlaylist`
+    let vars = serde_json::json!({
+        "uri": format!("spotify:playlist:{playlist_id}"),
+        "offset": 0,
+        "limit": 100,
+        "enableWatchFeedEntrypoint": false
+    });
+    if let Some(json) = pathfinder_query(client, token, "fetchPlaylist", vars, None).await {
+        if let Some(items) = json
+            .pointer("/data/playlistV2/content/items")
+            .and_then(Value::as_array)
+        {
+            let tracks: Vec<SpotifyTrack> = items
+                .iter()
+                .filter_map(|entry| {
+                    entry
+                        .pointer("/itemV2/data")
+                        .and_then(|d| parse_pathfinder_track(d, false))
+                })
+                .collect();
+            return Ok(tracks);
+        }
+    }
+
+    // Fallback: Web API /v1/playlists/{id}/tracks
     let url = format!("{WEB_API_BASE}/playlists/{playlist_id}/tracks?limit=100");
     let resp = spotify_send(client, Method::GET, &url, token, false).await?;
-
     if !resp.status().is_success() {
         return Err(format_api_error("Failed to load playlist tracks", &resp));
     }
 
     let json: Value = resp.json().await?;
-    let mut tracks: Vec<SpotifyTrack> = json
+    let tracks: Vec<SpotifyTrack> = json
         .get("items")
         .and_then(Value::as_array)
         .map(|items| {
@@ -331,7 +748,6 @@ pub async fn fetch_playlist_tracks(
         })
         .unwrap_or_default();
 
-    mark_liked_status(client, token, &mut tracks).await;
     Ok(tracks)
 }
 
@@ -350,25 +766,56 @@ pub async fn toggle_like_track(
     Ok(())
 }
 
-async fn mark_liked_status(client: &Client, token: &str, tracks: &mut [SpotifyTrack]) {
-    for chunk in tracks.chunks_mut(50) {
-        let ids: Vec<&str> = chunk.iter().map(|t| t.id.as_str()).collect();
-        let url = format!("{WEB_API_BASE}/me/tracks/contains?ids={}", ids.join(","));
-        if let Ok(resp) = spotify_send(client, Method::GET, &url, token, false).await {
-            if let Ok(flags) = resp.json::<Vec<bool>>().await {
-                for (track, liked) in chunk.iter_mut().zip(flags.into_iter()) {
-                    track.is_liked = liked;
-                }
-            }
-        }
-    }
-}
-
 pub async fn search_catalog(
     client: &Client,
     token: &str,
     query: &str,
 ) -> AppResult<SearchResults> {
+    // Primary: Pathfinder v2 `searchDesktop` (bypasses api.spotify.com/v1 429!)
+    let vars = serde_json::json!({
+        "searchTerm": query.trim(),
+        "offset": 0,
+        "limit": 12,
+        "numberOfTopResults": 5,
+        "includeAudiobooks": false,
+        "includeArtistHasConcertsField": false,
+        "includePreReleases": false,
+        "includeLocalConcertsField": false,
+        "includeAuthors": false
+    });
+    if let Some(json) = pathfinder_query(client, token, "searchDesktop", vars, None).await {
+        let tracks: Vec<SpotifyTrack> = json
+            .pointer("/data/searchV2/tracksV2/items")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|entry| {
+                        entry
+                            .pointer("/item/data")
+                            .and_then(|d| parse_pathfinder_track(d, false))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let playlists: Vec<SpotifyPlaylist> = json
+            .pointer("/data/searchV2/playlists/items")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|entry| entry.get("data").and_then(parse_pathfinder_playlist))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if !tracks.is_empty() || !playlists.is_empty() {
+            return Ok(SearchResults { tracks, playlists });
+        }
+    }
+
+    // Fallback: Web API /v1/search
     let encoded = urlencoding::encode(query.trim());
     let url = format!("{WEB_API_BASE}/search?q={encoded}&type=track,playlist&limit=12");
     let resp = spotify_send(client, Method::GET, &url, token, false).await?;
@@ -377,14 +824,12 @@ pub async fn search_catalog(
     }
 
     let json: Value = resp.json().await?;
-    let mut tracks: Vec<SpotifyTrack> = json
+    let tracks: Vec<SpotifyTrack> = json
         .get("tracks")
         .and_then(|t| t.get("items"))
         .and_then(Value::as_array)
         .map(|items| items.iter().filter_map(|t| parse_track(t, false)).collect())
         .unwrap_or_default();
-
-    mark_liked_status(client, token, &mut tracks).await;
 
     let playlists: Vec<SpotifyPlaylist> = json
         .get("playlists")
@@ -396,84 +841,8 @@ pub async fn search_catalog(
     Ok(SearchResults { tracks, playlists })
 }
 
-/// Fetches Spotify Home Feed: tries Pathfinder GraphQL first, then falls back cleanly to paced Web API shelves.
+/// Fetches Spotify Home Feed via Pathfinder v2 `home` (with live-resolved hash).
 pub async fn fetch_home_feed(
-    client: &Client,
-    token: &str,
-    endpoints: &SpotifyEndpointConfig,
-) -> AppResult<Vec<HomeSection>> {
-    // Attempt 1: Spotify Pathfinder GraphQL Home endpoint (with Client-Token)
-    if let Ok(sections) = try_pathfinder_home(client, token, endpoints).await {
-        if !sections.is_empty() {
-            return Ok(sections);
-        }
-    }
-
-    // Fallback: Build rich Spotify-style Home shelves with gentle pacing (avoids 429 bursts)
-    let mut sections = Vec::new();
-
-    let recent_url = format!("{WEB_API_BASE}/me/player/recently-played?limit=8");
-    if let Ok(resp) = spotify_send(client, Method::GET, &recent_url, token, false).await {
-        if let Ok(json) = resp.json::<Value>().await {
-            let items: Vec<HomeCard> = json
-                .get("items")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|entry| entry.get("track").and_then(|t| parse_track(t, false)))
-                        .map(|t| HomeCard {
-                            id: t.id,
-                            kind: "track".to_string(),
-                            title: t.name,
-                            subtitle: t.artists.join(", "),
-                            cover_url: t.cover_url,
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            if !items.is_empty() {
-                sections.push(HomeSection {
-                    title: "Recently Played".to_string(),
-                    items,
-                });
-            }
-        }
-    }
-
-    tokio::time::sleep(Duration::from_millis(250)).await;
-
-    let top_url = format!("{WEB_API_BASE}/me/top/tracks?limit=8&time_range=short_term");
-    if let Ok(resp) = spotify_send(client, Method::GET, &top_url, token, false).await {
-        if let Ok(json) = resp.json::<Value>().await {
-            let items: Vec<HomeCard> = json
-                .get("items")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|t| parse_track(t, false))
-                        .map(|t| HomeCard {
-                            id: t.id,
-                            kind: "track".to_string(),
-                            title: t.name,
-                            subtitle: t.artists.join(", "),
-                            cover_url: t.cover_url,
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            if !items.is_empty() {
-                sections.push(HomeSection {
-                    title: "Your Top Tracks".to_string(),
-                    items,
-                });
-            }
-        }
-    }
-
-    Ok(sections)
-}
-
-async fn try_pathfinder_home(
     client: &Client,
     token: &str,
     endpoints: &SpotifyEndpointConfig,
@@ -484,26 +853,25 @@ async fn try_pathfinder_home(
         "facet": "",
         "sectionItemsLimit": 10
     });
-    let extensions = serde_json::json!({
-        "persistedQuery": {
-            "version": 1,
-            "sha256Hash": endpoints.pathfinder_home_hash
+
+    let json_opt = match pathfinder_query(client, token, "home", variables.clone(), None).await {
+        Some(v) => Some(v),
+        None => {
+            pathfinder_query(
+                client,
+                token,
+                "home",
+                variables,
+                Some(&endpoints.pathfinder_home_hash),
+            )
+            .await
         }
-    });
+    };
 
-    let url = format!(
-        "https://api-partner.spotify.com/pathfinder/v1/query?operationName=home&variables={}&extensions={}",
-        urlencoding::encode(&variables.to_string()),
-        urlencoding::encode(&extensions.to_string())
-    );
-
-    let resp = spotify_send(client, Method::GET, &url, token, false).await?;
-
-    if !resp.status().is_success() {
+    let Some(json) = json_opt else {
         return Ok(Vec::new());
-    }
+    };
 
-    let json: Value = resp.json().await?;
     let mut sections = Vec::new();
     let Some(raw_sections) = json
         .pointer("/data/home/sectionContainer/sections/items")
@@ -525,7 +893,7 @@ async fn try_pathfinder_home(
                 let data = item.pointer("/content/data");
                 if let Some(d) = data {
                     let uri = d.get("uri").and_then(Value::as_str).unwrap_or("");
-                    let id = uri.rsplit(':').next().unwrap_or("").to_string();
+                    let id = id_from_uri(uri);
                     if id.is_empty() {
                         continue;
                     }
@@ -592,5 +960,20 @@ mod tests {
         assert_eq!(track.artists, vec!["Artist One", "Artist Two"]);
         assert_eq!(track.cover_url.as_deref(), Some("https://i.scdn.co/image/sample"));
         assert!(track.is_liked);
+    }
+
+    #[test]
+    fn extracts_pathfinder_hashes_from_web_player_bundle() {
+        let sample_js = r#"var a=new s.g("libraryV3","query","e25e473b160efdd4ababa7d98aa909ce0e5ab9c49c81f6d040da077a09e34ab3",null);var b=new s.g("profileAttributes","query","53bcb064f6cd18c23f752bc324a791194d20df612d8e1239c735144ab0399ced",null);"#;
+        let mut map = HashMap::new();
+        extract_hashes_from_js(sample_js, &mut map);
+        assert_eq!(
+            map.get("libraryV3").map(String::as_str),
+            Some("e25e473b160efdd4ababa7d98aa909ce0e5ab9c49c81f6d040da077a09e34ab3")
+        );
+        assert_eq!(
+            map.get("profileAttributes").map(String::as_str),
+            Some("53bcb064f6cd18c23f752bc324a791194d20df612d8e1239c735144ab0399ced")
+        );
     }
 }

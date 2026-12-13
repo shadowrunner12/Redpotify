@@ -8,6 +8,15 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WindowState {
+    pub width: u32,
+    pub height: u32,
+    pub x: Option<i32>,
+    pub y: Option<i32>,
+    pub maximized: bool,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct CacheStats {
     pub cached_tracks: u64,
@@ -131,6 +140,32 @@ impl Database {
             "ALTER TABLE offline_downloads ADD COLUMN cover_url TEXT",
             [],
         );
+        Ok(())
+    }
+
+    pub fn load_window_state(&self) -> Option<WindowState> {
+        let conn = self.conn.lock().expect("db lock poisoned");
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value FROM kv_settings WHERE key = 'window_state'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        raw.and_then(|s| serde_json::from_str::<WindowState>(&s).ok())
+    }
+
+    pub fn save_window_state(&self, ws: &WindowState) -> AppResult<()> {
+        let conn = self.conn.lock().expect("db lock poisoned");
+        let payload = serde_json::to_string(ws)?;
+        let now = chrono::Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO kv_settings (key, value, updated_at) VALUES ('window_state', ?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            params![payload, now],
+        )?;
         Ok(())
     }
 

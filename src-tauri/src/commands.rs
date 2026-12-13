@@ -304,14 +304,26 @@ pub async fn spotify_login_with_cookie(
 }
 
 #[tauri::command]
-pub fn spotify_auth_status(state: State<'_, AppState>) -> AppResult<SpotifyAuthStatus> {
+pub async fn spotify_auth_status(state: State<'_, AppState>) -> AppResult<SpotifyAuthStatus> {
     match state.db.load_spotify_session()? {
-        Some(s) => Ok(SpotifyAuthStatus {
-            logged_in: true,
-            user_id: s.user_id,
-            display_name: s.display_name,
-            avatar_url: s.avatar_url,
-        }),
+        Some(mut s) => {
+            if s.display_name.is_none() || s.user_id.is_none() {
+                if let Ok((client, token, _)) = ensure_spotify_client(&state).await {
+                    if let Ok((uid, name, avatar)) = fetch_profile(&client, &token).await {
+                        s.user_id = uid;
+                        s.display_name = name;
+                        s.avatar_url = avatar;
+                        let _ = state.db.save_spotify_session(&s);
+                    }
+                }
+            }
+            Ok(SpotifyAuthStatus {
+                logged_in: true,
+                user_id: s.user_id,
+                display_name: s.display_name,
+                avatar_url: s.avatar_url,
+            })
+        }
         None => Ok(SpotifyAuthStatus {
             logged_in: false,
             user_id: None,
