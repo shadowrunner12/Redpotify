@@ -57,8 +57,34 @@ fn persist_window_state(app: &tauri::AppHandle, window: &tauri::Window) {
     let _ = state.db.save_window_state(&ws);
 }
 
+fn install_crash_logger() {
+    let log_path = app_data_dir().join("crash.log");
+    std::panic::set_hook(Box::new(move |info| {
+        if let Some(dir) = log_path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let thread = std::thread::current();
+        let line = format!(
+            "[{}] panic in thread '{}': {}\n{}\n",
+            chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
+            thread.name().unwrap_or("unnamed"),
+            info,
+            std::backtrace::Backtrace::force_capture()
+        );
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+        {
+            let _ = f.write_all(line.as_bytes());
+        }
+    }));
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    install_crash_logger();
     crate::audio::source::cleanup_corrupt_stream_cache();
     let db_path = app_data_dir().join("redpotify.db");
     let db = Database::open(&db_path).expect("failed to initialize Redpotify SQLite database");

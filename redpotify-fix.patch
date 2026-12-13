@@ -1,0 +1,345 @@
+diff --git a/src-tauri/Cargo.toml b/src-tauri/Cargo.toml
+index 99d96e5..a38dff2 100644
+--- a/src-tauri/Cargo.toml
++++ b/src-tauri/Cargo.toml
+@@ -29,7 +29,7 @@ rodio = { version = "0.19", default-features = false, features = ["symphonia-all
+ rand = "0.8"
+ 
+ [profile.release]
+-panic = "abort"
++panic = "unwind"
+ codegen-units = 1
+ lto = true
+ opt-level = "s"
+diff --git a/src-tauri/src/audio/player.rs b/src-tauri/src/audio/player.rs
+index f76189c..40348b7 100644
+--- a/src-tauri/src/audio/player.rs
++++ b/src-tauri/src/audio/player.rs
+@@ -1,10 +1,10 @@
+ use crate::audio::eq::{EqSettings, EqSource, SharedEqState};
+ use crate::error::{AppError, AppResult};
+-use rodio::{Decoder, OutputStream, Sink, Source};
++use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink, Source};
+ use serde::Serialize;
+ use std::fs::File;
+ use std::io::BufReader;
+-use std::path::PathBuf;
++use std::path::{Path, PathBuf};
+ use std::sync::mpsc::{self, Sender};
+ use std::sync::{Arc, Mutex};
+ use std::thread;
+@@ -26,6 +26,7 @@ enum PlayerCmd {
+         path: PathBuf,
+         duration_ms: u64,
+         source_label: String,
++        reply: Sender<Result<(), String>>,
+     },
+     Play,
+     Pause,
+@@ -40,6 +41,27 @@ pub struct AudioPlayer {
+     eq: Arc<SharedEqState>,
+ }
+ 
++fn open_sink(
++    handle: &OutputStreamHandle,
++    path: &Path,
++    duration_ms: u64,
++    volume: f32,
++    eq: Arc<SharedEqState>,
++) -> Result<(Sink, u64), String> {
++    let file = File::open(path).map_err(|e| format!("cannot open audio file: {e}"))?;
++    let decoder = Decoder::new(BufReader::new(file))
++        .map_err(|e| format!("unsupported or corrupt audio file: {e}"))?;
++    let detected_ms = decoder
++        .total_duration()
++        .map(|d| d.as_millis() as u64)
++        .unwrap_or(duration_ms);
++    let sink = Sink::try_new(handle).map_err(|e| format!("audio output error: {e}"))?;
++    sink.set_volume(volume);
++    sink.append(EqSource::new(decoder.convert_samples::<f32>(), eq));
++    sink.play();
++    Ok((sink, detected_ms.max(duration_ms)))
++}
++
+ impl AudioPlayer {
+     pub fn new() -> Self {
+         let (tx, rx) = mpsc::channel::<PlayerCmd>();
+@@ -70,48 +92,45 @@ impl AudioPlayer {
+                             path,
+                             duration_ms,
+                             source_label,
++                            reply,
+                         } => {
+-                            if let Some((_, handle)) = output.as_ref() {
+-                                if let Some(old) = sink.take() {
+-                                    old.stop();
++                            if let Some(old) = sink.take() {
++                                old.stop();
++                            }
++                            let result = match output.as_ref() {
++                                None => Err("No audio output device found".to_string()),
++                                Some((_, handle)) => {
++                                    let vol = state_bg.lock().map(|s| s.volume).unwrap_or(0.8);
++                                    let eq_for_load = Arc::clone(&eq_bg);
++                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++                                        open_sink(handle, &path, duration_ms, vol, eq_for_load)
++                                    }))
++                                    .unwrap_or_else(|_| {
++                                        Err("The audio decoder crashed on this file".to_string())
++                                    })
+                                 }
+-                                if let Ok(file) = File::open(&path) {
+-                                    if let Ok(decoder) = Decoder::new(BufReader::new(file)) {
+-                                        let detected_ms = decoder
+-                                            .total_duration()
+-                                            .map(|d| d.as_millis() as u64)
+-                                            .unwrap_or(duration_ms);
+-                                        if let Ok(new_sink) = Sink::try_new(handle) {
+-                                            let vol = state_bg
+-                                                .lock()
+-                                                .map(|s| s.volume)
+-                                                .unwrap_or(0.8);
+-                                            new_sink.set_volume(vol);
+-                                            let eq_source = EqSource::new(
+-                                                decoder.convert_samples::<f32>(),
+-                                                Arc::clone(&eq_bg),
+-                                            );
+-                                            new_sink.append(eq_source);
+-                                            new_sink.play();
+-                                            sink = Some(new_sink);
+-
+-                                            if let Ok(mut st) = state_bg.lock() {
+-                                                st.is_playing = true;
+-                                                st.is_loading = false;
+-                                                st.position_ms = 0;
+-                                                st.duration_ms = detected_ms.max(duration_ms);
+-                                                st.finished = false;
+-                                                st.source_label = Some(source_label);
+-                                            }
+-                                            continue;
+-                                        }
++                            };
++                            match result {
++                                Ok((new_sink, total_ms)) => {
++                                    sink = Some(new_sink);
++                                    if let Ok(mut st) = state_bg.lock() {
++                                        st.is_playing = true;
++                                        st.is_loading = false;
++                                        st.position_ms = 0;
++                                        st.duration_ms = total_ms;
++                                        st.finished = false;
++                                        st.source_label = Some(source_label);
+                                     }
++                                    let _ = reply.send(Ok(()));
++                                }
++                                Err(msg) => {
++                                    if let Ok(mut st) = state_bg.lock() {
++                                        st.is_playing = false;
++                                        st.is_loading = false;
++                                        st.finished = false;
++                                    }
++                                    let _ = reply.send(Err(msg));
+                                 }
+-                            }
+-                            if let Ok(mut st) = state_bg.lock() {
+-                                st.is_playing = false;
+-                                st.is_loading = false;
+-                                st.finished = false;
+                             }
+                         }
+                         PlayerCmd::Play => {
+@@ -190,13 +209,20 @@ impl AudioPlayer {
+     }
+ 
+     pub fn load_file(&self, path: PathBuf, duration_ms: u64, source_label: String) -> AppResult<()> {
++        let (reply_tx, reply_rx) = mpsc::channel();
+         self.tx
+             .send(PlayerCmd::LoadFile {
+                 path,
+                 duration_ms,
+                 source_label,
++                reply: reply_tx,
+             })
+-            .map_err(|_| AppError::Config("Audio thread unavailable".to_string()))
++            .map_err(|_| AppError::Config("Audio thread unavailable".to_string()))?;
++        match reply_rx.recv_timeout(Duration::from_secs(10)) {
++            Ok(Ok(())) => Ok(()),
++            Ok(Err(msg)) => Err(AppError::Config(msg)),
++            Err(_) => Err(AppError::Config("Audio thread did not respond".to_string())),
++        }
+     }
+ 
+     pub fn play(&self) -> AppResult<()> {
+@@ -230,7 +256,7 @@ impl AudioPlayer {
+     }
+ 
+     pub fn state(&self) -> PlaybackState {
+-        self.state.lock().expect("playback state poisoned").clone()
++        self.state.lock().unwrap_or_else(|e| e.into_inner()).clone()
+     }
+ 
+     pub fn get_eq(&self) -> EqSettings {
+diff --git a/src-tauri/src/audio/source.rs b/src-tauri/src/audio/source.rs
+index ebba357..c37731c 100644
+--- a/src-tauri/src/audio/source.rs
++++ b/src-tauri/src/audio/source.rs
+@@ -1674,6 +1674,8 @@ async fn run_ytdlp_to_file(
+         let _ = std::fs::remove_file(&part_clone);
+         let mut cmd = Command::new(bin);
+         apply_no_window(&mut cmd);
++        cmd.env("PYTHONIOENCODING", "utf-8");
++        cmd.env("PYTHONUTF8", "1");
+         cmd.args([
+             "-f",
+             "bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio",
+@@ -1737,6 +1739,11 @@ async fn try_ytdlp_engine(
+     };
+     let dest = dest_dir.join(format!("{file_prefix}_ytdlp.m4a"));
+     let custom_cookies = app_data_dir().join("youtube_cookies.txt");
++    // Optional: a file named youtube_browser.txt containing e.g. "firefox" makes yt-dlp read that browser's cookies
++    let browser_cookie = std::fs::read_to_string(app_data_dir().join("youtube_browser.txt"))
++        .ok()
++        .map(|s| s.trim().to_string())
++        .filter(|s| !s.is_empty());
+     let mut last_err = String::new();
+ 
+     // If user provided youtube_cookies.txt, try it FIRST with cookie-compatible clients (tv, mweb, web)
+@@ -1769,6 +1776,37 @@ async fn try_ytdlp_engine(
+                 Err(e) => last_err = format!("cookies: {e}"),
+             }
+         }
++    } else if let Some(browser) = browser_cookie {
++        match run_ytdlp_to_file(
++            bin.clone(),
++            target.clone(),
++            dest.clone(),
++            proxy_arg.clone(),
++            vec![
++                "--cookies-from-browser".to_string(),
++                browser,
++                "--extractor-args".to_string(),
++                "youtube:player_client=tv,mweb,web_embedded".to_string(),
++            ],
++        )
++        .await
++        {
++            Ok(size) => {
++                return Ok((
++                    ResolvedStream {
++                        url: String::new(),
++                        provider: "yt-dlp (browser cookies)".to_string(),
++                        source_id: source_id.to_string(),
++                        title: track.name.clone(),
++                        mime_type: "audio/mp4".to_string(),
++                        user_agent: None,
++                    },
++                    dest,
++                    size,
++                ));
++            }
++            Err(e) => last_err = format!("browser cookies: {e}"),
++        }
+     } else {
+         match run_ytdlp_to_file(
+             bin.clone(),
+@@ -1887,37 +1925,37 @@ pub async fn download_verified_audio_to_dir(
+     let mut errors: Vec<String> = Vec::new();
+ 
+     // 1. Official JioSaavn Direct API (320kbps AAC/M4A — direct official servers, zero YouTube)
+-    match try_jiosaavn_engine(client, track, quality, dest_dir, file_prefix).await {
++    match with_budget(12, try_jiosaavn_engine(client, track, quality, dest_dir, file_prefix)).await {
+         Ok(res) => return Ok(res),
+         Err(e) => errors.push(format!("JioSaavn: {e}")),
+     }
+ 
+     // 2. SoundCloud v2 (Progressive + HLS MP3 — great for Persian & indie tracks, zero YouTube)
+-    match try_soundcloud_engine(client, track, dest_dir, file_prefix).await {
++    match with_budget(45, try_soundcloud_engine(client, track, dest_dir, file_prefix)).await {
+         Ok(res) => return Ok(res),
+         Err(e) => errors.push(format!("SoundCloud: {e}")),
+     }
+ 
+     // 3. HiFi-API manifest mirrors (real CDN AAC/FLAC, zero YouTube)
+-    match try_hifi_engine(client, track, quality, dest_dir, file_prefix).await {
++    match with_budget(20, try_hifi_engine(client, track, quality, dest_dir, file_prefix)).await {
+         Ok(res) => return Ok(res),
+         Err(e) => errors.push(format!("HiFi: {e}")),
+     }
+ 
+     // 4. YouTube InnerTube (music.youtube.com + www.youtube.com, prefers AAC/M4A)
+-    match try_innertube_engine(client, yt_source_id, yt_title, quality, dest_dir, file_prefix).await {
++    match with_budget(12, try_innertube_engine(client, yt_source_id, yt_title, quality, dest_dir, file_prefix)).await {
+         Ok(res) => return Ok(res),
+         Err(e) => errors.push(format!("YouTube: {e}")),
+     }
+ 
+     // 5. Silent auto-managed yt-dlp direct-to-file + browser cookie recovery
+-    match try_ytdlp_engine(client, yt_source_id, track, proxy, dest_dir, file_prefix).await {
++    match with_budget(60, try_ytdlp_engine(client, yt_source_id, track, proxy, dest_dir, file_prefix)).await {
+         Ok(res) => return Ok(res),
+         Err(e) => errors.push(format!("yt-dlp: {e}")),
+     }
+ 
+     // 6. Piped API fallback
+-    match try_piped_engine(client, yt_source_id, yt_title, quality, dest_dir, file_prefix).await {
++    match with_budget(15, try_piped_engine(client, yt_source_id, yt_title, quality, dest_dir, file_prefix)).await {
+         Ok(res) => return Ok(res),
+         Err(e) => errors.push(format!("Piped: {e}")),
+     }
+@@ -1928,6 +1966,17 @@ pub async fn download_verified_audio_to_dir(
+     )))
+ }
+ 
++/// Hard time limit for one engine so a dead host can never block playback for a long time.
++async fn with_budget<T>(
++    secs: u64,
++    fut: impl std::future::Future<Output = Result<T, String>>,
++) -> Result<T, String> {
++    match tokio::time::timeout(Duration::from_secs(secs), fut).await {
++        Ok(result) => result,
++        Err(_) => Err(format!("timed out after {secs}s")),
++    }
++}
++
+ /// P2: Test every audio engine independently with a known track and return per-engine pass/fail diagnostics.
+ pub async fn run_audio_diagnostics(
+     client: &Client,
+diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
+index 0615674..728c6ae 100644
+--- a/src-tauri/src/lib.rs
++++ b/src-tauri/src/lib.rs
+@@ -57,8 +57,34 @@ fn persist_window_state(app: &tauri::AppHandle, window: &tauri::Window) {
+     let _ = state.db.save_window_state(&ws);
+ }
+ 
++fn install_crash_logger() {
++    let log_path = app_data_dir().join("crash.log");
++    std::panic::set_hook(Box::new(move |info| {
++        if let Some(dir) = log_path.parent() {
++            let _ = std::fs::create_dir_all(dir);
++        }
++        let thread = std::thread::current();
++        let line = format!(
++            "[{}] panic in thread '{}': {}\n{}\n",
++            chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
++            thread.name().unwrap_or("unnamed"),
++            info,
++            std::backtrace::Backtrace::force_capture()
++        );
++        use std::io::Write;
++        if let Ok(mut f) = std::fs::OpenOptions::new()
++            .create(true)
++            .append(true)
++            .open(&log_path)
++        {
++            let _ = f.write_all(line.as_bytes());
++        }
++    }));
++}
++
+ #[cfg_attr(mobile, tauri::mobile_entry_point)]
+ pub fn run() {
++    install_crash_logger();
+     crate::audio::source::cleanup_corrupt_stream_cache();
+     let db_path = app_data_dir().join("redpotify.db");
+     let db = Database::open(&db_path).expect("failed to initialize Redpotify SQLite database");

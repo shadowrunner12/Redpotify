@@ -1,10 +1,10 @@
 use crate::audio::eq::{EqSettings, EqSource, SharedEqState};
 use crate::error::{AppError, AppResult};
-use rodio::{Decoder, OutputStream, Sink, Source};
+use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink, Source};
 use serde::Serialize;
 use std::fs::File;
 use std::io::BufReader;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -26,6 +26,7 @@ enum PlayerCmd {
         path: PathBuf,
         duration_ms: u64,
         source_label: String,
+        reply: Sender<Result<(), String>>,
     },
     Play,
     Pause,
@@ -38,6 +39,27 @@ pub struct AudioPlayer {
     tx: Sender<PlayerCmd>,
     state: Arc<Mutex<PlaybackState>>,
     eq: Arc<SharedEqState>,
+}
+
+fn open_sink(
+    handle: &OutputStreamHandle,
+    path: &Path,
+    duration_ms: u64,
+    volume: f32,
+    eq: Arc<SharedEqState>,
+) -> Result<(Sink, u64), String> {
+    let file = File::open(path).map_err(|e| format!("cannot open audio file: {e}"))?;
+    let decoder = Decoder::new(BufReader::new(file))
+        .map_err(|e| format!("unsupported or corrupt audio file: {e}"))?;
+    let detected_ms = decoder
+        .total_duration()
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(duration_ms);
+    let sink = Sink::try_new(handle).map_err(|e| format!("audio output error: {e}"))?;
+    sink.set_volume(volume);
+    sink.append(EqSource::new(decoder.convert_samples::<f32>(), eq));
+    sink.play();
+    Ok((sink, detected_ms.max(duration_ms)))
 }
 
 impl AudioPlayer {
@@ -70,48 +92,45 @@ impl AudioPlayer {
                             path,
                             duration_ms,
                             source_label,
+                            reply,
                         } => {
-                            if let Some((_, handle)) = output.as_ref() {
-                                if let Some(old) = sink.take() {
-                                    old.stop();
-                                }
-                                if let Ok(file) = File::open(&path) {
-                                    if let Ok(decoder) = Decoder::new(BufReader::new(file)) {
-                                        let detected_ms = decoder
-                                            .total_duration()
-                                            .map(|d| d.as_millis() as u64)
-                                            .unwrap_or(duration_ms);
-                                        if let Ok(new_sink) = Sink::try_new(handle) {
-                                            let vol = state_bg
-                                                .lock()
-                                                .map(|s| s.volume)
-                                                .unwrap_or(0.8);
-                                            new_sink.set_volume(vol);
-                                            let eq_source = EqSource::new(
-                                                decoder.convert_samples::<f32>(),
-                                                Arc::clone(&eq_bg),
-                                            );
-                                            new_sink.append(eq_source);
-                                            new_sink.play();
-                                            sink = Some(new_sink);
-
-                                            if let Ok(mut st) = state_bg.lock() {
-                                                st.is_playing = true;
-                                                st.is_loading = false;
-                                                st.position_ms = 0;
-                                                st.duration_ms = detected_ms.max(duration_ms);
-                                                st.finished = false;
-                                                st.source_label = Some(source_label);
-                                            }
-                                            continue;
-                                        }
-                                    }
-                                }
+                            if let Some(old) = sink.take() {
+                                old.stop();
                             }
-                            if let Ok(mut st) = state_bg.lock() {
-                                st.is_playing = false;
-                                st.is_loading = false;
-                                st.finished = false;
+                            let result = match output.as_ref() {
+                                None => Err("No audio output device found".to_string()),
+                                Some((_, handle)) => {
+                                    let vol = state_bg.lock().map(|s| s.volume).unwrap_or(0.8);
+                                    let eq_for_load = Arc::clone(&eq_bg);
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        open_sink(handle, &path, duration_ms, vol, eq_for_load)
+                                    }))
+                                    .unwrap_or_else(|_| {
+                                        Err("The audio decoder crashed on this file".to_string())
+                                    })
+                                }
+                            };
+                            match result {
+                                Ok((new_sink, total_ms)) => {
+                                    sink = Some(new_sink);
+                                    if let Ok(mut st) = state_bg.lock() {
+                                        st.is_playing = true;
+                                        st.is_loading = false;
+                                        st.position_ms = 0;
+                                        st.duration_ms = total_ms;
+                                        st.finished = false;
+                                        st.source_label = Some(source_label);
+                                    }
+                                    let _ = reply.send(Ok(()));
+                                }
+                                Err(msg) => {
+                                    if let Ok(mut st) = state_bg.lock() {
+                                        st.is_playing = false;
+                                        st.is_loading = false;
+                                        st.finished = false;
+                                    }
+                                    let _ = reply.send(Err(msg));
+                                }
                             }
                         }
                         PlayerCmd::Play => {
@@ -190,13 +209,20 @@ impl AudioPlayer {
     }
 
     pub fn load_file(&self, path: PathBuf, duration_ms: u64, source_label: String) -> AppResult<()> {
+        let (reply_tx, reply_rx) = mpsc::channel();
         self.tx
             .send(PlayerCmd::LoadFile {
                 path,
                 duration_ms,
                 source_label,
+                reply: reply_tx,
             })
-            .map_err(|_| AppError::Config("Audio thread unavailable".to_string()))
+            .map_err(|_| AppError::Config("Audio thread unavailable".to_string()))?;
+        match reply_rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(msg)) => Err(AppError::Config(msg)),
+            Err(_) => Err(AppError::Config("Audio thread did not respond".to_string())),
+        }
     }
 
     pub fn play(&self) -> AppResult<()> {
@@ -230,7 +256,7 @@ impl AudioPlayer {
     }
 
     pub fn state(&self) -> PlaybackState {
-        self.state.lock().expect("playback state poisoned").clone()
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn get_eq(&self) -> EqSettings {

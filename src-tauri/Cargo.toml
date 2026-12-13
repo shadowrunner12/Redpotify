@@ -29,7 +29,7 @@ rodio = { version = "0.19", default-features = false, features = ["symphonia-all
 rand = "0.8"
 
 [profile.release]
-panic = "abort"
+panic = "unwind"
 codegen-units = 1
 lto = true
 opt-level = "s"

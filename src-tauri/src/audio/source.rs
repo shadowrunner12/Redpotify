@@ -1674,6 +1674,8 @@ async fn run_ytdlp_to_file(
         let _ = std::fs::remove_file(&part_clone);
         let mut cmd = Command::new(bin);
         apply_no_window(&mut cmd);
+        cmd.env("PYTHONIOENCODING", "utf-8");
+        cmd.env("PYTHONUTF8", "1");
         cmd.args([
             "-f",
             "bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio",
@@ -1737,6 +1739,11 @@ async fn try_ytdlp_engine(
     };
     let dest = dest_dir.join(format!("{file_prefix}_ytdlp.m4a"));
     let custom_cookies = app_data_dir().join("youtube_cookies.txt");
+    // Optional: a file named youtube_browser.txt containing e.g. "firefox" makes yt-dlp read that browser's cookies
+    let browser_cookie = std::fs::read_to_string(app_data_dir().join("youtube_browser.txt"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let mut last_err = String::new();
 
     // If user provided youtube_cookies.txt, try it FIRST with cookie-compatible clients (tv, mweb, web)
@@ -1768,6 +1775,37 @@ async fn try_ytdlp_engine(
                 }
                 Err(e) => last_err = format!("cookies: {e}"),
             }
+        }
+    } else if let Some(browser) = browser_cookie {
+        match run_ytdlp_to_file(
+            bin.clone(),
+            target.clone(),
+            dest.clone(),
+            proxy_arg.clone(),
+            vec![
+                "--cookies-from-browser".to_string(),
+                browser,
+                "--extractor-args".to_string(),
+                "youtube:player_client=tv,mweb,web_embedded".to_string(),
+            ],
+        )
+        .await
+        {
+            Ok(size) => {
+                return Ok((
+                    ResolvedStream {
+                        url: String::new(),
+                        provider: "yt-dlp (browser cookies)".to_string(),
+                        source_id: source_id.to_string(),
+                        title: track.name.clone(),
+                        mime_type: "audio/mp4".to_string(),
+                        user_agent: None,
+                    },
+                    dest,
+                    size,
+                ));
+            }
+            Err(e) => last_err = format!("browser cookies: {e}"),
         }
     } else {
         match run_ytdlp_to_file(
@@ -1887,37 +1925,37 @@ pub async fn download_verified_audio_to_dir(
     let mut errors: Vec<String> = Vec::new();
 
     // 1. Official JioSaavn Direct API (320kbps AAC/M4A — direct official servers, zero YouTube)
-    match try_jiosaavn_engine(client, track, quality, dest_dir, file_prefix).await {
+    match with_budget(12, try_jiosaavn_engine(client, track, quality, dest_dir, file_prefix)).await {
         Ok(res) => return Ok(res),
         Err(e) => errors.push(format!("JioSaavn: {e}")),
     }
 
     // 2. SoundCloud v2 (Progressive + HLS MP3 — great for Persian & indie tracks, zero YouTube)
-    match try_soundcloud_engine(client, track, dest_dir, file_prefix).await {
+    match with_budget(45, try_soundcloud_engine(client, track, dest_dir, file_prefix)).await {
         Ok(res) => return Ok(res),
         Err(e) => errors.push(format!("SoundCloud: {e}")),
     }
 
     // 3. HiFi-API manifest mirrors (real CDN AAC/FLAC, zero YouTube)
-    match try_hifi_engine(client, track, quality, dest_dir, file_prefix).await {
+    match with_budget(20, try_hifi_engine(client, track, quality, dest_dir, file_prefix)).await {
         Ok(res) => return Ok(res),
         Err(e) => errors.push(format!("HiFi: {e}")),
     }
 
     // 4. YouTube InnerTube (music.youtube.com + www.youtube.com, prefers AAC/M4A)
-    match try_innertube_engine(client, yt_source_id, yt_title, quality, dest_dir, file_prefix).await {
+    match with_budget(12, try_innertube_engine(client, yt_source_id, yt_title, quality, dest_dir, file_prefix)).await {
         Ok(res) => return Ok(res),
         Err(e) => errors.push(format!("YouTube: {e}")),
     }
 
     // 5. Silent auto-managed yt-dlp direct-to-file + browser cookie recovery
-    match try_ytdlp_engine(client, yt_source_id, track, proxy, dest_dir, file_prefix).await {
+    match with_budget(60, try_ytdlp_engine(client, yt_source_id, track, proxy, dest_dir, file_prefix)).await {
         Ok(res) => return Ok(res),
         Err(e) => errors.push(format!("yt-dlp: {e}")),
     }
 
     // 6. Piped API fallback
-    match try_piped_engine(client, yt_source_id, yt_title, quality, dest_dir, file_prefix).await {
+    match with_budget(15, try_piped_engine(client, yt_source_id, yt_title, quality, dest_dir, file_prefix)).await {
         Ok(res) => return Ok(res),
         Err(e) => errors.push(format!("Piped: {e}")),
     }
@@ -1926,6 +1964,17 @@ pub async fn download_verified_audio_to_dir(
         "All audio engines failed ({}). Run Audio Diagnostics in Settings or try another VPN.",
         errors.join(" | ")
     )))
+}
+
+/// Hard time limit for one engine so a dead host can never block playback for a long time.
+async fn with_budget<T>(
+    secs: u64,
+    fut: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    match tokio::time::timeout(Duration::from_secs(secs), fut).await {
+        Ok(result) => result,
+        Err(_) => Err(format!("timed out after {secs}s")),
+    }
 }
 
 /// P2: Test every audio engine independently with a known track and return per-engine pass/fail diagnostics.
