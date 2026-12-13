@@ -1,11 +1,14 @@
-use crate::config::{AudioQuality, ProxyConfig, ProxyMode};
+use crate::config::{app_data_dir, AudioQuality, ProxyConfig, ProxyMode};
 use crate::error::{AppError, AppResult};
 use crate::spotify::models::SpotifyTrack;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::path::PathBuf;
 use std::process::Command;
+use std::sync::OnceLock;
 use std::time::Duration;
+use tokio::sync::RwLock;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AudioCandidate {
@@ -24,6 +27,7 @@ pub struct ResolvedStream {
     pub source_id: String,
     pub title: String,
     pub mime_type: String,
+    pub user_agent: Option<String>,
 }
 
 const PIPED_INSTANCES: &[&str] = &[
@@ -32,6 +36,18 @@ const PIPED_INSTANCES: &[&str] = &[
     "https://api.piped.private.coffee",
     "https://pipedapi.leptons.xyz",
 ];
+
+#[derive(Clone)]
+struct CachedVisitorData {
+    fetched_at_secs: u64,
+    visitor_id: String,
+}
+
+static VISITOR_CACHE: OnceLock<RwLock<Option<CachedVisitorData>>> = OnceLock::new();
+
+fn visitor_cache() -> &'static RwLock<Option<CachedVisitorData>> {
+    VISITOR_CACHE.get_or_init(|| RwLock::new(None))
+}
 
 #[cfg(windows)]
 fn apply_no_window(cmd: &mut Command) {
@@ -42,6 +58,47 @@ fn apply_no_window(cmd: &mut Command) {
 
 #[cfg(not(windows))]
 fn apply_no_window(_cmd: &mut Command) {}
+
+/// Fetch an anonymous YouTube visitorData ID from sw.js_data (cached 1 hour).
+/// Used by SimpMusic / NewPipe / yt-dlp so InnerTube player clients don't get rejected.
+async fn fetch_anonymous_visitor_data(client: &Client) -> Option<String> {
+    let now_secs = chrono::Utc::now().timestamp().max(0) as u64;
+    {
+        let guard = visitor_cache().read().await;
+        if let Some(cached) = guard
+            .as_ref()
+            .filter(|c| now_secs.saturating_sub(c.fetched_at_secs) < 3600)
+        {
+            return Some(cached.visitor_id.clone());
+        }
+    }
+
+    let resp = client
+        .get("https://www.youtube.com/sw.js_data")
+        .timeout(Duration::from_secs(8))
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let text = resp.text().await.ok()?;
+    let trimmed = text.trim_start_matches(")]}'").trim();
+    let json: Value = serde_json::from_str(trimmed).ok()?;
+    let visitor = json
+        .pointer("/0/2/0/0/13")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+
+    let mut guard = visitor_cache().write().await;
+    *guard = Some(CachedVisitorData {
+        fetched_at_secs: now_secs,
+        visitor_id: visitor.clone(),
+    });
+    Some(visitor)
+}
 
 /// Score how closely a candidate matches a Spotify track (higher is better).
 pub fn score_candidate(track: &SpotifyTrack, candidate: &AudioCandidate) -> i64 {
@@ -95,7 +152,6 @@ fn collect_innertube_videos(val: &Value, out: &mut Vec<AudioCandidate>) {
     }
     match val {
         Value::Object(map) => {
-            // Standard YouTube videoRenderer
             if let Some(vr) = map.get("videoRenderer") {
                 if let Some(vid) = vr.get("videoId").and_then(Value::as_str) {
                     if !out.iter().any(|c| c.source_id == vid) {
@@ -130,7 +186,6 @@ fn collect_innertube_videos(val: &Value, out: &mut Vec<AudioCandidate>) {
                     }
                 }
             }
-            // YouTube Music musicResponsiveListItemRenderer
             if let Some(mr) = map.get("musicResponsiveListItemRenderer") {
                 let vid = mr
                     .pointer("/playlistItemData/videoId")
@@ -190,9 +245,7 @@ fn collect_innertube_videos(val: &Value, out: &mut Vec<AudioCandidate>) {
     }
 }
 
-/// Primary Search: Direct YouTube Music & YouTube InnerTube API (no yt-dlp, no CMD window, no Piped).
 async fn search_innertube(client: &Client, query: &str) -> Vec<AudioCandidate> {
-    // 1. Try YouTube Music WEB_REMIX search (best audio matches)
     let ytm_body = serde_json::json!({
         "context": {
             "client": {
@@ -226,7 +279,6 @@ async fn search_innertube(client: &Client, query: &str) -> Vec<AudioCandidate> {
         }
     }
 
-    // 2. Fallback to standard YouTube WEB search
     let yt_body = serde_json::json!({
         "context": {
             "client": {
@@ -268,14 +320,12 @@ pub async fn search_candidates(
 ) -> AppResult<Vec<AudioCandidate>> {
     let query = format!("{} - {} audio", track.artists.join(" "), track.name);
 
-    // Tier 1: Direct YouTube Music / YouTube InnerTube API (fast, pure Rust, zero CMD windows)
     let mut yt_items = search_innertube(client, &query).await;
     if !yt_items.is_empty() {
         yt_items.sort_by_key(|c| -score_candidate(track, c));
         return Ok(yt_items);
     }
 
-    // Tier 2: Piped API instances
     for base in PIPED_INSTANCES {
         let url = format!(
             "{base}/search?q={}&filter=music_songs",
@@ -294,7 +344,6 @@ pub async fn search_candidates(
         }
     }
 
-    // Tier 3: Silent yt-dlp fallback (CREATE_NO_WINDOW on Windows)
     if let Ok(mut items) = search_with_ytdlp(&query) {
         if !items.is_empty() {
             items.sort_by_key(|c| -score_candidate(track, c));
@@ -348,8 +397,63 @@ fn parse_piped_search(json: &Value) -> Vec<AudioCandidate> {
     out
 }
 
+fn ytdlp_managed_path() -> PathBuf {
+    let bin_name = if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" };
+    app_data_dir().join("bin").join(bin_name)
+}
+
+fn find_ytdlp_binary() -> Option<PathBuf> {
+    let managed = ytdlp_managed_path();
+    if managed.exists() && managed.metadata().map(|m| m.len() > 1_000_000).unwrap_or(false) {
+        return Some(managed);
+    }
+    let mut probe = Command::new("yt-dlp");
+    apply_no_window(&mut probe);
+    if probe.arg("--version").output().map(|o| o.status.success()).unwrap_or(false) {
+        return Some(PathBuf::from("yt-dlp"));
+    }
+    None
+}
+
+/// Automatically downloads official yt-dlp binary into Redpotify's local bin folder (one-time, silent).
+async fn ensure_ytdlp_binary(client: &Client) -> Option<PathBuf> {
+    if let Some(existing) = find_ytdlp_binary() {
+        return Some(existing);
+    }
+
+    let download_url = if cfg!(windows) {
+        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
+    } else {
+        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp"
+    };
+
+    let resp = client
+        .get(download_url)
+        .timeout(Duration::from_secs(45))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = resp.bytes().await.ok()?;
+    if bytes.len() < 1_000_000 {
+        return None;
+    }
+
+    let dest = ytdlp_managed_path();
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).ok()?;
+    }
+    std::fs::write(&dest, &bytes).ok()?;
+    Some(dest)
+}
+
 fn search_with_ytdlp(query: &str) -> AppResult<Vec<AudioCandidate>> {
-    let mut cmd = Command::new("yt-dlp");
+    let Some(bin) = find_ytdlp_binary() else {
+        return Ok(Vec::new());
+    };
+    let mut cmd = Command::new(bin);
     apply_no_window(&mut cmd);
     let output = cmd
         .args([
@@ -423,7 +527,6 @@ fn pick_best_innertube_audio(json: &Value, quality: &AudioQuality) -> Option<(St
             .and_then(Value::as_u64)
             .unwrap_or(128_000);
         let dist = bitrate.abs_diff(target_bitrate);
-        // Strongly prefer audio/mp4 (AAC/M4A) because symphonia decodes it natively without opus/webm issues
         let format_bonus = if mime.contains("audio/mp4") {
             0
         } else {
@@ -437,20 +540,26 @@ fn pick_best_innertube_audio(json: &Value, quality: &AudioQuality) -> Option<(St
     best.map(|(_, u, m)| (u, m))
 }
 
-/// Primary Stream Resolver: Direct YouTube InnerTube `/youtubei/v1/player` (ANDROID_VR & IOS clients).
+/// Engine 1: Direct YouTube InnerTube `/youtubei/v1/player` with Nov 2026 clients + X-YouTube-Client-Name + visitorData.
 async fn resolve_via_innertube(
     client: &Client,
     source_id: &str,
     quality: &AudioQuality,
-) -> Option<(String, String)> {
+) -> Result<(String, String, String), String> {
+    let visitor = fetch_anonymous_visitor_data(client).await;
+    let mut last_status = "no response".to_string();
+
     let clients = [
         (
             "ANDROID_VR",
+            "28",
+            "1.65.10",
+            "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
             serde_json::json!({
                 "context": {
                     "client": {
                         "clientName": "ANDROID_VR",
-                        "clientVersion": "1.60.19",
+                        "clientVersion": "1.65.10",
                         "deviceMake": "Oculus",
                         "deviceModel": "Quest 3",
                         "androidSdkVersion": 32,
@@ -464,15 +573,41 @@ async fn resolve_via_innertube(
                 "contentCheckOk": true,
                 "racyCheckOk": true
             }),
-            "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+        ),
+        (
+            "ANDROID",
+            "3",
+            "21.26.364",
+            "com.google.android.youtube/21.26.364 (Linux; U; Android 15; en_US; Pixel 9 Pro Build/AP3A.241105.008) gzip",
+            serde_json::json!({
+                "context": {
+                    "client": {
+                        "clientName": "ANDROID",
+                        "clientVersion": "21.26.364",
+                        "deviceMake": "Google",
+                        "deviceModel": "Pixel 9 Pro",
+                        "androidSdkVersion": 35,
+                        "osName": "Android",
+                        "osVersion": "15",
+                        "hl": "en",
+                        "gl": "US"
+                    }
+                },
+                "videoId": source_id,
+                "contentCheckOk": true,
+                "racyCheckOk": true
+            }),
         ),
         (
             "IOS",
+            "5",
+            "21.26.4",
+            "com.google.ios.youtube/21.26.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
             serde_json::json!({
                 "context": {
                     "client": {
                         "clientName": "IOS",
-                        "clientVersion": "20.10.4",
+                        "clientVersion": "21.26.4",
                         "deviceMake": "Apple",
                         "deviceModel": "iPhone16,2",
                         "osName": "iPhone",
@@ -485,30 +620,188 @@ async fn resolve_via_innertube(
                 "contentCheckOk": true,
                 "racyCheckOk": true
             }),
-            "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
         ),
     ];
 
-    for (_name, payload, ua) in clients {
-        if let Ok(resp) = client
+    for (name, client_num, client_ver, ua, mut payload) in clients {
+        if let Some(ref vis) = visitor {
+            payload["context"]["client"]["visitorData"] = Value::String(vis.clone());
+        }
+        let mut req = client
             .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
             .timeout(Duration::from_secs(12))
             .header("User-Agent", ua)
+            .header("X-YouTube-Client-Name", client_num)
+            .header("X-YouTube-Client-Version", client_ver)
             .header("Content-Type", "application/json")
-            .json(&payload)
-            .send()
-            .await
-        {
-            if resp.status().is_success() {
+            .json(&payload);
+
+        if let Some(ref vis) = visitor {
+            req = req.header("X-Goog-Visitor-Id", vis);
+        }
+
+        match req.send().await {
+            Ok(resp) if resp.status().is_success() => {
                 if let Ok(json) = resp.json::<Value>().await {
-                    if let Some(found) = pick_best_innertube_audio(&json, quality) {
-                        return Some(found);
+                    if let Some((url, mime)) = pick_best_innertube_audio(&json, quality) {
+                        return Ok((url, mime, ua.to_string()));
                     }
+                    let play_status = json
+                        .pointer("/playabilityStatus/status")
+                        .and_then(Value::as_str)
+                        .unwrap_or("NO_FORMATS");
+                    let reason = json
+                        .pointer("/playabilityStatus/reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    last_status = format!("{name}:{play_status} {reason}").trim().to_string();
                 }
+            }
+            Ok(resp) => {
+                last_status = format!("{name}:HTTP {}", resp.status().as_u16());
+            }
+            Err(e) => {
+                last_status = format!("{name}:{e}");
             }
         }
     }
+
+    Err(last_status)
+}
+
+/// Engine 2: JioSaavn 320kbps direct MP4/AAC audio (Spotube's non-YouTube audio source, immune to YouTube bot checks).
+async fn resolve_via_jiosaavn(
+    client: &Client,
+    title: &str,
+    quality: &AudioQuality,
+) -> Option<ResolvedStream> {
+    let clean_query = title
+        .replace("(Official Audio)", "")
+        .replace("(Official Video)", "")
+        .replace("(Official Music Video)", "")
+        .replace("[Official Audio]", "");
+    let url = format!(
+        "https://saavn.dev/api/search/songs?query={}&limit=5",
+        urlencoding::encode(clean_query.trim())
+    );
+    let resp = client
+        .get(&url)
+        .timeout(Duration::from_secs(10))
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let json: Value = resp.json().await.ok()?;
+    let results = json.pointer("/data/results").and_then(Value::as_array)?;
+    let preferred = match quality {
+        AudioQuality::Low => "96kbps",
+        AudioQuality::Medium => "160kbps",
+        AudioQuality::High | AudioQuality::Lossless => "320kbps",
+    };
+
+    for song in results {
+        let Some(urls) = song.get("downloadUrl").and_then(Value::as_array) else {
+            continue;
+        };
+        let picked = urls
+            .iter()
+            .find(|u| u.get("quality").and_then(Value::as_str) == Some(preferred))
+            .or_else(|| urls.last());
+        if let Some(stream_url) = picked
+            .and_then(|u| u.get("url").or_else(|| u.get("link")))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            let sid = song
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("saavn")
+                .to_string();
+            let sname = song
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or(title)
+                .to_string();
+            return Some(ResolvedStream {
+                url: stream_url.to_string(),
+                provider: "jiosaavn".to_string(),
+                source_id: sid,
+                title: sname,
+                mime_type: "audio/mp4".to_string(),
+                user_agent: None,
+            });
+        }
+    }
     None
+}
+
+/// Engine 3: Silent auto-managed yt-dlp (downloads yt-dlp.exe automatically if missing, ZERO CMD windows).
+async fn resolve_via_ytdlp(
+    client: &Client,
+    source_id: &str,
+    title: &str,
+    proxy: &ProxyConfig,
+) -> Result<ResolvedStream, String> {
+    let Some(bin) = ensure_ytdlp_binary(client).await else {
+        return Err("yt-dlp unavailable".to_string());
+    };
+
+    let proxy_arg = if proxy.mode == ProxyMode::Manual {
+        proxy
+            .audio_proxy_url
+            .clone()
+            .filter(|_| proxy.split_proxy)
+            .or_else(|| proxy.manual_proxy_url())
+    } else {
+        None
+    };
+
+    let vid_url = format!("https://www.youtube.com/watch?v={source_id}");
+    let out = tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new(bin);
+        apply_no_window(&mut cmd);
+        cmd.args([
+            "-f",
+            "bestaudio[ext=m4a]/bestaudio",
+            "-g",
+            "--no-warnings",
+            "--no-playlist",
+        ]);
+        if let Some(p) = proxy_arg {
+            cmd.args(["--proxy", &p]);
+        }
+        cmd.arg(vid_url);
+        cmd.output()
+    })
+    .await
+    .map_err(|e| format!("task err: {e}"))?
+    .map_err(|e| format!("exec err: {e}"))?;
+
+    if out.status.success() {
+        let direct = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if direct.starts_with("http") {
+            return Ok(ResolvedStream {
+                url: direct,
+                provider: "yt-dlp".to_string(),
+                source_id: source_id.to_string(),
+                title: title.to_string(),
+                mime_type: "audio/mp4".to_string(),
+                user_agent: None,
+            });
+        }
+    }
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let snippet = stderr.lines().last().unwrap_or("failed").trim();
+    Err(snippet.chars().take(120).collect())
 }
 
 pub async fn resolve_audio_stream(
@@ -518,18 +811,33 @@ pub async fn resolve_audio_stream(
     quality: &AudioQuality,
     proxy: &ProxyConfig,
 ) -> AppResult<ResolvedStream> {
-    // Tier 1: Direct YouTube InnerTube player (ANDROID_VR / IOS — pure Rust, zero CMD windows)
-    if let Some((stream_url, mime)) = resolve_via_innertube(client, source_id, quality).await {
-        return Ok(ResolvedStream {
-            url: stream_url,
-            provider: "youtube".to_string(),
-            source_id: source_id.to_string(),
-            title: title.to_string(),
-            mime_type: mime,
-        });
+    // Engine 1: Direct YouTube InnerTube (Nov 2026 ANDROID_VR / ANDROID / IOS + visitorData)
+    let yt_err = match resolve_via_innertube(client, source_id, quality).await {
+        Ok((stream_url, mime, ua)) => {
+            return Ok(ResolvedStream {
+                url: stream_url,
+                provider: "youtube".to_string(),
+                source_id: source_id.to_string(),
+                title: title.to_string(),
+                mime_type: mime,
+                user_agent: Some(ua),
+            });
+        }
+        Err(reason) => reason,
+    };
+
+    // Engine 2: JioSaavn 320kbps direct MP4/AAC (immune to YouTube VPN bot checks!)
+    if let Some(saavn_stream) = resolve_via_jiosaavn(client, title, quality).await {
+        return Ok(saavn_stream);
     }
 
-    // Tier 2: Piped API instances
+    // Engine 3: Silent auto-managed yt-dlp (downloads yt-dlp.exe automatically if needed, zero CMD windows)
+    let ytdlp_err = match resolve_via_ytdlp(client, source_id, title, proxy).await {
+        Ok(stream) => return Ok(stream),
+        Err(reason) => reason,
+    };
+
+    // Engine 4: Piped API fallback
     for base in PIPED_INSTANCES {
         let url = format!("{base}/streams/{source_id}");
         if let Ok(resp) = client.get(&url).timeout(Duration::from_secs(8)).send().await {
@@ -542,6 +850,7 @@ pub async fn resolve_audio_stream(
                             source_id: source_id.to_string(),
                             title: title.to_string(),
                             mime_type: mime,
+                            user_agent: None,
                         });
                     }
                 }
@@ -549,41 +858,9 @@ pub async fn resolve_audio_stream(
         }
     }
 
-    // Tier 3: Silent yt-dlp fallback (CREATE_NO_WINDOW prevents CMD window flashing on Windows)
-    let mut cmd = Command::new("yt-dlp");
-    apply_no_window(&mut cmd);
-    cmd.args(["-f", "bestaudio[ext=m4a]/bestaudio", "-g", "--no-warnings"]);
-    if proxy.mode == ProxyMode::Manual {
-        if let Some(p) = proxy
-            .audio_proxy_url
-            .clone()
-            .filter(|_| proxy.split_proxy)
-            .or_else(|| proxy.manual_proxy_url())
-        {
-            cmd.args(["--proxy", &p]);
-        }
-    }
-    cmd.arg(format!("https://www.youtube.com/watch?v={source_id}"));
-
-    if let Ok(out) = cmd.output() {
-        if out.status.success() {
-            let direct = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !direct.is_empty() {
-                return Ok(ResolvedStream {
-                    url: direct,
-                    provider: "yt-dlp".to_string(),
-                    source_id: source_id.to_string(),
-                    title: title.to_string(),
-                    mime_type: "audio/mp4".to_string(),
-                });
-            }
-        }
-    }
-
-    Err(AppError::Spotify(
-        "Could not stream this track. Check your Proxy/VPN connection or try Alternative Match."
-            .to_string(),
-    ))
+    Err(AppError::Spotify(format!(
+        "Audio stream failed (YouTube: {yt_err} | yt-dlp: {ytdlp_err}). Try another VPN server or Alternative Match."
+    )))
 }
 
 fn pick_best_piped_audio(json: &Value, quality: &AudioQuality) -> Option<(String, String)> {

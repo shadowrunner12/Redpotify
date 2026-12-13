@@ -114,15 +114,38 @@ async fn stream_track_into_player(state: &AppState, track: &SpotifyTrack) -> App
     };
     let file_path = cache_dir.join(format!("{}_{}.{ext}", track.id, resolved.source_id));
 
-    if !file_path.exists() {
-        let bytes = client
-            .get(&resolved.url)
+    let cached_ok = file_path
+        .metadata()
+        .map(|m| m.len() > 4096)
+        .unwrap_or(false);
+    if !cached_ok {
+        let mut req = client.get(&resolved.url);
+        if let Some(ref ua) = resolved.user_agent {
+            req = req.header("User-Agent", ua);
+        }
+        let resp = req
             .send()
             .await
-            .inspect_err(|_| state.player.set_loading(false))?
+            .inspect_err(|_| state.player.set_loading(false))?;
+        if !resp.status().is_success() {
+            state.player.set_loading(false);
+            return Err(AppError::Spotify(format!(
+                "Audio CDN rejected stream (HTTP {}) from {}. Try Alternative Match.",
+                resp.status().as_u16(),
+                resolved.provider
+            )));
+        }
+        let bytes = resp
             .bytes()
             .await
             .inspect_err(|_| state.player.set_loading(false))?;
+        if bytes.len() <= 4096 {
+            state.player.set_loading(false);
+            return Err(AppError::Spotify(format!(
+                "Received empty/invalid audio stream from {}. Try Alternative Match.",
+                resolved.provider
+            )));
+        }
         std::fs::write(&file_path, &bytes)?;
         let _ = crate::cache::enforce_dir_size_limit(&cache_dir, settings.cache_limit_mb);
     }
