@@ -116,9 +116,6 @@ pub fn run() {
                         }
                     }
                     "quit" => {
-                        if let Some(win) = app.get_webview_window("main") {
-                            persist_window_state(app, win.as_ref().window());
-                        }
                         app.exit(0);
                     }
                     _ => {}

@@ -308,8 +308,8 @@ pub async fn spotify_auth_status(state: State<'_, AppState>) -> AppResult<Spotif
     match state.db.load_spotify_session()? {
         Some(mut s) => {
             if s.display_name.is_none() || s.user_id.is_none() {
-                if let Ok((client, token, _)) = ensure_spotify_client(&state).await {
-                    if let Ok((uid, name, avatar)) = fetch_profile(&client, &token).await {
+                if let Ok((client, session, _)) = ensure_valid_session(&state).await {
+                    if let Ok((uid, name, avatar)) = fetch_profile(&client, &session.access_token).await {
                         s.user_id = uid;
                         s.display_name = name;
                         s.avatar_url = avatar;
