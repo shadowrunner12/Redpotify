@@ -1706,6 +1706,12 @@ async fn run_ytdlp_to_file(
     }
     let _ = std::fs::remove_file(&part_path);
     let stderr = String::from_utf8_lossy(&out.stderr);
+    if stderr.contains("Requested format is not available") {
+        return Err("no formats: install the Deno JS runtime so yt-dlp can solve YouTube challenges".to_string());
+    }
+    if stderr.contains("not a bot") {
+        return Err("YouTube rejected these cookies or this IP (export fresh cookies)".to_string());
+    }
     let snippet = stderr.lines().last().unwrap_or("failed").trim();
     Err(snippet.chars().take(100).collect())
 }
@@ -1925,37 +1931,37 @@ pub async fn download_verified_audio_to_dir(
     let mut errors: Vec<String> = Vec::new();
 
     // 1. Official JioSaavn Direct API (320kbps AAC/M4A — direct official servers, zero YouTube)
-    match with_budget(12, try_jiosaavn_engine(client, track, quality, dest_dir, file_prefix)).await {
+    match with_budget(12, try_jiosaavn_engine(client, track, quality, dest_dir, file_prefix)).await.and_then(check_playable) {
         Ok(res) => return Ok(res),
         Err(e) => errors.push(format!("JioSaavn: {e}")),
     }
 
     // 2. SoundCloud v2 (Progressive + HLS MP3 — great for Persian & indie tracks, zero YouTube)
-    match with_budget(45, try_soundcloud_engine(client, track, dest_dir, file_prefix)).await {
+    match with_budget(45, try_soundcloud_engine(client, track, dest_dir, file_prefix)).await.and_then(check_playable) {
         Ok(res) => return Ok(res),
         Err(e) => errors.push(format!("SoundCloud: {e}")),
     }
 
     // 3. HiFi-API manifest mirrors (real CDN AAC/FLAC, zero YouTube)
-    match with_budget(20, try_hifi_engine(client, track, quality, dest_dir, file_prefix)).await {
+    match with_budget(20, try_hifi_engine(client, track, quality, dest_dir, file_prefix)).await.and_then(check_playable) {
         Ok(res) => return Ok(res),
         Err(e) => errors.push(format!("HiFi: {e}")),
     }
 
     // 4. YouTube InnerTube (music.youtube.com + www.youtube.com, prefers AAC/M4A)
-    match with_budget(12, try_innertube_engine(client, yt_source_id, yt_title, quality, dest_dir, file_prefix)).await {
+    match with_budget(12, try_innertube_engine(client, yt_source_id, yt_title, quality, dest_dir, file_prefix)).await.and_then(check_playable) {
         Ok(res) => return Ok(res),
         Err(e) => errors.push(format!("YouTube: {e}")),
     }
 
     // 5. Silent auto-managed yt-dlp direct-to-file + browser cookie recovery
-    match with_budget(60, try_ytdlp_engine(client, yt_source_id, track, proxy, dest_dir, file_prefix)).await {
+    match with_budget(60, try_ytdlp_engine(client, yt_source_id, track, proxy, dest_dir, file_prefix)).await.and_then(check_playable) {
         Ok(res) => return Ok(res),
         Err(e) => errors.push(format!("yt-dlp: {e}")),
     }
 
     // 6. Piped API fallback
-    match with_budget(15, try_piped_engine(client, yt_source_id, yt_title, quality, dest_dir, file_prefix)).await {
+    match with_budget(15, try_piped_engine(client, yt_source_id, yt_title, quality, dest_dir, file_prefix)).await.and_then(check_playable) {
         Ok(res) => return Ok(res),
         Err(e) => errors.push(format!("Piped: {e}")),
     }
@@ -1964,6 +1970,60 @@ pub async fn download_verified_audio_to_dir(
         "All audio engines failed ({}). Run Audio Diagnostics in Settings or try another VPN.",
         errors.join(" | ")
     )))
+}
+
+/// True when the audio decoder can open the file. The decoder can panic on some containers, so the call is isolated.
+fn is_decodable(path: &Path) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Ok(file) = File::open(path) else {
+            return false;
+        };
+        rodio::Decoder::new(std::io::BufReader::new(file)).is_ok()
+    }))
+    .unwrap_or(false)
+}
+
+fn append_diag_log(line: &str) {
+    let path = app_data_dir().join("crash.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(
+            f,
+            "[{}] {}",
+            chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
+            line
+        );
+    }
+}
+
+/// Rejects files the player cannot open, so the next engine gets a chance.
+/// The bad file is kept in bad_audio and its first bytes are logged to find out what it was.
+fn check_playable(
+    res: (ResolvedStream, PathBuf, u64),
+) -> Result<(ResolvedStream, PathBuf, u64), String> {
+    let (stream, path, size) = res;
+    if is_decodable(&path) {
+        return Ok((stream, path, size));
+    }
+    let mut head = [0u8; 48];
+    let n = File::open(&path)
+        .and_then(|mut f| f.read(&mut head))
+        .unwrap_or(0);
+    let hex: String = head[..n].iter().map(|b| format!("{b:02x}")).collect();
+    append_diag_log(&format!(
+        "undecodable audio from {} ({}, {} bytes) head={}",
+        stream.provider, stream.mime_type, size, hex
+    ));
+    let bad_dir = app_data_dir().join("bad_audio");
+    let _ = std::fs::create_dir_all(&bad_dir);
+    if let Some(name) = path.file_name() {
+        if std::fs::rename(&path, bad_dir.join(name)).is_err() {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    Err(format!(
+        "{} returned a file the player cannot decode",
+        stream.provider
+    ))
 }
 
 /// Hard time limit for one engine so a dead host can never block playback for a long time.
