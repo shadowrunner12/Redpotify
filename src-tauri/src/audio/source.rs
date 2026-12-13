@@ -434,6 +434,88 @@ async fn stream_url_to_verified_file(
     Ok(total_bytes)
 }
 
+/// Download a SoundCloud audio/mpeg HLS (.m3u8) playlist by concatenating its MP3 segments into a verified file.
+async fn stream_hls_mp3_to_verified_file(
+    client: &Client,
+    m3u8_url: &str,
+    dest_path: &Path,
+) -> Result<u64, String> {
+    let resp = client
+        .get(m3u8_url)
+        .timeout(Duration::from_secs(12))
+        .send()
+        .await
+        .map_err(|e| format!("m3u8 net err: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("m3u8 HTTP {}", resp.status().as_u16()));
+    }
+    let playlist = resp.text().await.map_err(|e| format!("m3u8 read err: {e}"))?;
+    let segments: Vec<String> = playlist
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#') && l.starts_with("http"))
+        .map(String::from)
+        .collect();
+    if segments.is_empty() {
+        return Err("empty hls playlist".to_string());
+    }
+
+    if let Some(parent) = dest_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let part_path = dest_path.with_extension("part");
+    let _ = std::fs::remove_file(&part_path);
+    let mut file = File::create(&part_path).map_err(|e| format!("file err: {e}"))?;
+
+    let mut total_bytes: u64 = 0;
+    let mut header_checked = false;
+    for seg_url in segments {
+        let s_resp = client
+            .get(&seg_url)
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&part_path);
+                format!("hls seg err: {e}")
+            })?;
+        if !s_resp.status().is_success() {
+            let _ = std::fs::remove_file(&part_path);
+            return Err(format!("hls seg HTTP {}", s_resp.status().as_u16()));
+        }
+        let bytes = s_resp.bytes().await.map_err(|e| {
+            let _ = std::fs::remove_file(&part_path);
+            format!("hls seg read err: {e}")
+        })?;
+        if !header_checked && bytes.len() >= 12 {
+            if !is_valid_audio_magic(&bytes) {
+                drop(file);
+                let _ = std::fs::remove_file(&part_path);
+                return Err("hls invalid audio magic".to_string());
+            }
+            header_checked = true;
+        }
+        file.write_all(&bytes).map_err(|e| {
+            let _ = std::fs::remove_file(&part_path);
+            format!("write err: {e}")
+        })?;
+        total_bytes += bytes.len() as u64;
+    }
+
+    drop(file);
+    if !header_checked || total_bytes <= 4096 {
+        let _ = std::fs::remove_file(&part_path);
+        return Err(format!("hls short payload ({total_bytes}B)"));
+    }
+
+    let _ = std::fs::remove_file(dest_path);
+    std::fs::rename(&part_path, dest_path).map_err(|e| {
+        let _ = std::fs::remove_file(&part_path);
+        format!("rename err: {e}")
+    })?;
+    Ok(total_bytes)
+}
+
 /// Decode a HiFi-API `/track/` JSON payload into a real CDN media URL + mime type.
 pub fn parse_hifi_track_payload(t_json: &Value, quality_hint: &str) -> Option<(String, String)> {
     if let Some(direct) = t_json
@@ -562,7 +644,7 @@ async fn try_hifi_engine(
         let search_url = format!("{base}/search/?s={encoded_q}");
         let Ok(resp) = client
             .get(&search_url)
-            .timeout(Duration::from_secs(7))
+            .timeout(Duration::from_secs(4))
             .header("Accept", "application/json")
             .send()
             .await
@@ -758,24 +840,57 @@ async fn try_soundcloud_engine(
     }
     scored.sort_by(|a, b| b.0.cmp(&a.0));
 
-    let mut last_err = "no progressive mp3".to_string();
-    for (_, item) in scored.into_iter().take(3) {
+    let mut last_err = "no mp3/hls stream".to_string();
+    for (_, item) in scored.into_iter().take(5) {
         let Some(transcodings) = item.pointer("/media/transcodings").and_then(Value::as_array) else {
             continue;
         };
-        let prog = transcodings.iter().find(|t| {
-            t.pointer("/format/protocol").and_then(Value::as_str) == Some("progressive")
-        });
-        let Some(prog_url) = prog.and_then(|t| t.get("url")).and_then(Value::as_str) else {
+        // Prefer progressive MP3 first, then HLS audio/mpeg (which SoundCloud uses for most tracks)
+        let picked = transcodings
+            .iter()
+            .find(|t| {
+                t.pointer("/format/protocol").and_then(Value::as_str) == Some("progressive")
+                    && !t.get("snipped").and_then(Value::as_bool).unwrap_or(false)
+            })
+            .or_else(|| {
+                transcodings.iter().find(|t| {
+                    t.pointer("/format/protocol").and_then(Value::as_str) == Some("hls")
+                        && t.pointer("/format/mime_type")
+                            .and_then(Value::as_str)
+                            .map(|m| m.contains("mpeg"))
+                            .unwrap_or(false)
+                        && !t.get("snipped").and_then(Value::as_bool).unwrap_or(false)
+                })
+            })
+            .or_else(|| {
+                transcodings.iter().find(|t| {
+                    t.pointer("/format/protocol").and_then(Value::as_str) == Some("progressive")
+                })
+            })
+            .or_else(|| {
+                transcodings.iter().find(|t| {
+                    t.pointer("/format/protocol").and_then(Value::as_str) == Some("hls")
+                        && t.pointer("/format/mime_type")
+                            .and_then(Value::as_str)
+                            .map(|m| m.contains("mpeg"))
+                            .unwrap_or(false)
+                })
+            });
+
+        let Some(transcoding) = picked else {
+            continue;
+        };
+        let is_hls = transcoding.pointer("/format/protocol").and_then(Value::as_str) == Some("hls");
+        let Some(t_url) = transcoding.get("url").and_then(Value::as_str) else {
             continue;
         };
         let track_auth = item.get("track_authorization").and_then(Value::as_str).unwrap_or("");
-        let sep = if prog_url.contains('?') { '&' } else { '?' };
+        let sep = if t_url.contains('?') { '&' } else { '?' };
         let resolve_url = if track_auth.is_empty() {
-            format!("{prog_url}{sep}client_id={cid}")
+            format!("{t_url}{sep}client_id={cid}")
         } else {
             format!(
-                "{prog_url}{sep}client_id={cid}&track_authorization={}",
+                "{t_url}{sep}client_id={cid}&track_authorization={}",
                 urlencoding::encode(track_auth)
             )
         };
@@ -798,14 +913,19 @@ async fn try_soundcloud_engine(
         let title = item.get("title").and_then(Value::as_str).unwrap_or(&track.name).to_string();
         let stream = ResolvedStream {
             url: cdn_url.to_string(),
-            provider: "soundcloud".to_string(),
+            provider: if is_hls { "soundcloud-hls".to_string() } else { "soundcloud".to_string() },
             source_id: sid.clone(),
             title,
             mime_type: "audio/mpeg".to_string(),
             user_agent: None,
         };
         let dest = dest_dir.join(format!("{file_prefix}_sc_{sid}.mp3"));
-        match stream_url_to_verified_file(client, &stream, &dest).await {
+        let dl_res = if is_hls {
+            stream_hls_mp3_to_verified_file(client, cdn_url, &dest).await
+        } else {
+            stream_url_to_verified_file(client, &stream, &dest).await
+        };
+        match dl_res {
             Ok(size) => return Ok((stream, dest, size)),
             Err(e) => last_err = format!("cdn {e}"),
         }
@@ -1556,48 +1676,53 @@ async fn try_ytdlp_engine(
         format!("https://www.youtube.com/watch?v={source_id}")
     };
     let dest = dest_dir.join(format!("{file_prefix}_ytdlp.m4a"));
+    let custom_cookies = app_data_dir().join("youtube_cookies.txt");
+    let mut last_err = String::new();
 
-    let first_err = match run_ytdlp_to_file(
-        bin.clone(),
-        target.clone(),
-        dest.clone(),
-        proxy_arg.clone(),
-        vec![
-            "--extractor-args".to_string(),
-            "youtube:player_client=android_vr,tv,web_embedded".to_string(),
-        ],
-    )
-    .await
-    {
-        Ok(size) => {
-            return Ok((
-                ResolvedStream {
-                    url: String::new(),
-                    provider: "yt-dlp".to_string(),
-                    source_id: source_id.to_string(),
-                    title: track.name.clone(),
-                    mime_type: "audio/mp4".to_string(),
-                    user_agent: None,
-                },
-                dest,
-                size,
-            ));
+    // If user provided youtube_cookies.txt, try it FIRST with cookie-compatible clients (tv, mweb, web)
+    if custom_cookies.exists() {
+        let cookie_path = custom_cookies.to_string_lossy().to_string();
+        for extra in [
+            vec![
+                "--cookies".to_string(),
+                cookie_path.clone(),
+                "--extractor-args".to_string(),
+                "youtube:player_client=tv,mweb,web_embedded".to_string(),
+            ],
+            vec!["--cookies".to_string(), cookie_path],
+        ] {
+            match run_ytdlp_to_file(bin.clone(), target.clone(), dest.clone(), proxy_arg.clone(), extra).await {
+                Ok(size) => {
+                    return Ok((
+                        ResolvedStream {
+                            url: String::new(),
+                            provider: "yt-dlp (cookies)".to_string(),
+                            source_id: source_id.to_string(),
+                            title: track.name.clone(),
+                            mime_type: "audio/mp4".to_string(),
+                            user_agent: None,
+                        },
+                        dest,
+                        size,
+                    ));
+                }
+                Err(e) => last_err = format!("cookies: {e}"),
+            }
         }
-        Err(e) => e,
-    };
-
-    if first_err.contains("not a bot") || first_err.contains("Sign in") || first_err.contains("LOGIN_REQUIRED") {
-        let custom_cookies = app_data_dir().join("youtube_cookies.txt");
-        if custom_cookies.exists() {
-            if let Ok(size) = run_ytdlp_to_file(
-                bin.clone(),
-                target.clone(),
-                dest.clone(),
-                proxy_arg.clone(),
-                vec!["--cookies".to_string(), custom_cookies.to_string_lossy().to_string()],
-            )
-            .await
-            {
+    } else {
+        match run_ytdlp_to_file(
+            bin.clone(),
+            target.clone(),
+            dest.clone(),
+            proxy_arg.clone(),
+            vec![
+                "--extractor-args".to_string(),
+                "youtube:player_client=android_vr,tv,web_embedded".to_string(),
+            ],
+        )
+        .await
+        {
+            Ok(size) => {
                 return Ok((
                     ResolvedStream {
                         url: String::new(),
@@ -1611,35 +1736,37 @@ async fn try_ytdlp_engine(
                     size,
                 ));
             }
-        }
-
-        for browser in ["firefox", "edge", "chrome", "brave"] {
-            if let Ok(size) = run_ytdlp_to_file(
-                bin.clone(),
-                target.clone(),
-                dest.clone(),
-                proxy_arg.clone(),
-                vec!["--cookies-from-browser".to_string(), browser.to_string()],
-            )
-            .await
-            {
-                return Ok((
-                    ResolvedStream {
-                        url: String::new(),
-                        provider: "yt-dlp".to_string(),
-                        source_id: source_id.to_string(),
-                        title: track.name.clone(),
-                        mime_type: "audio/mp4".to_string(),
-                        user_agent: None,
-                    },
-                    dest,
-                    size,
-                ));
-            }
+            Err(e) => last_err = e,
         }
     }
 
-    Err(first_err)
+    // Fallback: yt-dlp SoundCloud search (immune to YouTube bot checks!)
+    let sc_target = format!("scsearch1:{} {}", track.artists.join(" "), track.name);
+    let sc_dest = dest_dir.join(format!("{file_prefix}_ytdlp_sc.mp3"));
+    if let Ok(size) = run_ytdlp_to_file(
+        bin.clone(),
+        sc_target,
+        sc_dest.clone(),
+        proxy_arg.clone(),
+        vec![],
+    )
+    .await
+    {
+        return Ok((
+            ResolvedStream {
+                url: String::new(),
+                provider: "yt-dlp (soundcloud)".to_string(),
+                source_id: source_id.to_string(),
+                title: track.name.clone(),
+                mime_type: "audio/mpeg".to_string(),
+                user_agent: None,
+            },
+            sc_dest,
+            size,
+        ));
+    }
+
+    Err(last_err)
 }
 
 async fn try_piped_engine(
@@ -1699,16 +1826,16 @@ pub async fn download_verified_audio_to_dir(
     let _ = std::fs::create_dir_all(dest_dir);
     let mut errors: Vec<String> = Vec::new();
 
-    // 1. HiFi-API manifest mirrors (real CDN AAC/FLAC, zero YouTube)
-    match try_hifi_engine(client, track, quality, dest_dir, file_prefix).await {
-        Ok(res) => return Ok(res),
-        Err(e) => errors.push(format!("HiFi: {e}")),
-    }
-
-    // 2. SoundCloud v2 direct progressive MP3 (zero YouTube)
+    // 1. SoundCloud v2 (Progressive + HLS MP3 — fastest & immune to YouTube bot checks)
     match try_soundcloud_engine(client, track, dest_dir, file_prefix).await {
         Ok(res) => return Ok(res),
         Err(e) => errors.push(format!("SoundCloud: {e}")),
+    }
+
+    // 2. HiFi-API manifest mirrors (real CDN AAC/FLAC, zero YouTube)
+    match try_hifi_engine(client, track, quality, dest_dir, file_prefix).await {
+        Ok(res) => return Ok(res),
+        Err(e) => errors.push(format!("HiFi: {e}")),
     }
 
     // 3. JioSaavn 320kbps direct MP4/AAC (zero YouTube)
