@@ -8,6 +8,7 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
@@ -79,6 +80,90 @@ struct CachedSoundCloudClientId {
 static VISITOR_CACHE: OnceLock<RwLock<Option<CachedVisitorData>>> = OnceLock::new();
 static HIFI_CACHE: OnceLock<RwLock<Option<CachedHifiHosts>>> = OnceLock::new();
 static SC_CLIENT_CACHE: OnceLock<RwLock<Option<CachedSoundCloudClientId>>> = OnceLock::new();
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Engine {
+    JioSaavn,
+    SoundCloud,
+    HiFi,
+    YouTube,
+    YtDlp,
+    Piped,
+}
+
+impl Engine {
+    fn label(self) -> &'static str {
+        match self {
+            Engine::JioSaavn => "JioSaavn",
+            Engine::SoundCloud => "SoundCloud",
+            Engine::HiFi => "HiFi",
+            Engine::YouTube => "YouTube",
+            Engine::YtDlp => "yt-dlp",
+            Engine::Piped => "Piped",
+        }
+    }
+}
+
+/// Remembers which engine worked last and which ones are down, so dead engines are not retried on every play.
+#[derive(Default)]
+struct EngineHealth {
+    last_good: Option<Engine>,
+    down_until: Vec<(Engine, Instant)>,
+}
+
+static ENGINE_HEALTH: OnceLock<std::sync::Mutex<EngineHealth>> = OnceLock::new();
+
+fn engine_health() -> std::sync::MutexGuard<'static, EngineHealth> {
+    ENGINE_HEALTH
+        .get_or_init(|| std::sync::Mutex::new(EngineHealth::default()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+fn engine_is_down(engine: Engine) -> bool {
+    let now = Instant::now();
+    engine_health()
+        .down_until
+        .iter()
+        .any(|(e, until)| *e == engine && *until > now)
+}
+
+fn mark_engine_down(engine: Engine, secs: u64) {
+    let mut health = engine_health();
+    health.down_until.retain(|(e, _)| *e != engine);
+    health
+        .down_until
+        .push((engine, Instant::now() + Duration::from_secs(secs)));
+    if health.last_good == Some(engine) {
+        health.last_good = None;
+    }
+}
+
+fn mark_engine_good(engine: Engine) {
+    let mut health = engine_health();
+    health.down_until.retain(|(e, _)| *e != engine);
+    health.last_good = Some(engine);
+}
+
+/// Network or block style failures that are worth remembering; a plain "no match" is not.
+fn looks_like_outage(err: &str) -> bool {
+    let e = err.to_lowercase();
+    [
+        "timed out",
+        "connect",
+        "error sending request",
+        "http 401",
+        "http 403",
+        "http 502",
+        "http 503",
+        "login_required",
+        "not a bot",
+        "no client_id",
+        "no formats",
+    ]
+    .iter()
+    .any(|k| e.contains(k))
+}
 
 fn visitor_cache() -> &'static RwLock<Option<CachedVisitorData>> {
     VISITOR_CACHE.get_or_init(|| RwLock::new(None))
@@ -1383,6 +1468,62 @@ fn ytdlp_managed_path() -> PathBuf {
     app_data_dir().join("bin").join(bin_name)
 }
 
+fn deno_managed_path() -> PathBuf {
+    let bin_name = if cfg!(windows) { "deno.exe" } else { "deno" };
+    app_data_dir().join("bin").join(bin_name)
+}
+
+/// yt-dlp needs a JavaScript runtime to solve YouTube challenges. Download Deno next to yt-dlp (Windows only).
+async fn ensure_deno_binary(client: &Client) -> Option<PathBuf> {
+    let managed = deno_managed_path();
+    if managed.metadata().map(|m| m.len() > 10_000_000).unwrap_or(false) {
+        return Some(managed);
+    }
+    if !cfg!(windows) {
+        return None;
+    }
+    let url = "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip";
+    let resp = client
+        .get(url)
+        .timeout(Duration::from_secs(300))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = resp.bytes().await.ok()?;
+    if bytes.len() < 10_000_000 {
+        return None;
+    }
+    let bin_dir = managed.parent()?.to_path_buf();
+    std::fs::create_dir_all(&bin_dir).ok()?;
+    let zip_path = bin_dir.join("deno.zip");
+    std::fs::write(&zip_path, &bytes).ok()?;
+
+    let zip_arg = zip_path.to_string_lossy().to_string();
+    let dir_arg = bin_dir.to_string_lossy().to_string();
+    let unpacked = tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new("powershell");
+        apply_no_window(&mut cmd);
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &format!("Expand-Archive -LiteralPath '{zip_arg}' -DestinationPath '{dir_arg}' -Force"),
+        ]);
+        cmd.output().map(|o| o.status.success()).unwrap_or(false)
+    })
+    .await
+    .unwrap_or(false);
+    let _ = std::fs::remove_file(&zip_path);
+    if unpacked && managed.exists() {
+        Some(managed)
+    } else {
+        None
+    }
+}
+
 fn find_ytdlp_binary() -> Option<PathBuf> {
     let managed = ytdlp_managed_path();
     if managed.exists() && managed.metadata().map(|m| m.len() > 1_000_000).unwrap_or(false) {
@@ -1685,6 +1826,10 @@ async fn run_ytdlp_to_file(
             "--no-playlist",
             "--no-part",
         ]);
+        let deno = deno_managed_path();
+        if deno.exists() {
+            cmd.args(["--js-runtimes", &format!("deno:{}", deno.display())]);
+        }
         if let Some(p) = proxy_arg {
             cmd.args(["--proxy", &p]);
         }
@@ -1727,6 +1872,19 @@ async fn try_ytdlp_engine(
     let Some(bin) = ensure_ytdlp_binary(client).await else {
         return Err("yt-dlp unavailable".to_string());
     };
+
+    // Fetch Deno in the background once, so the engine time limit cannot cancel the big download
+    if !deno_managed_path().exists() {
+        static DENO_FETCH_STARTED: AtomicBool = AtomicBool::new(false);
+        if !DENO_FETCH_STARTED.swap(true, Ordering::SeqCst) {
+            let c = client.clone();
+            tokio::spawn(async move {
+                if ensure_deno_binary(&c).await.is_none() {
+                    DENO_FETCH_STARTED.store(false, Ordering::SeqCst);
+                }
+            });
+        }
+    }
 
     let proxy_arg = if proxy.mode == ProxyMode::Manual {
         proxy
@@ -1930,40 +2088,65 @@ pub async fn download_verified_audio_to_dir(
     let _ = std::fs::create_dir_all(dest_dir);
     let mut errors: Vec<String> = Vec::new();
 
-    // 1. Official JioSaavn Direct API (320kbps AAC/M4A — direct official servers, zero YouTube)
-    match with_budget(12, try_jiosaavn_engine(client, track, quality, dest_dir, file_prefix)).await.and_then(check_playable) {
-        Ok(res) => return Ok(res),
-        Err(e) => errors.push(format!("JioSaavn: {e}")),
+    let mut order = vec![
+        Engine::JioSaavn,
+        Engine::SoundCloud,
+        Engine::HiFi,
+        Engine::YouTube,
+        Engine::YtDlp,
+        Engine::Piped,
+    ];
+    // Try the engine that worked last first. With YouTube cookies set up, yt-dlp goes first.
+    let last_good = engine_health().last_good;
+    let preferred = last_good.or_else(|| {
+        let has_cookies = app_data_dir().join("youtube_cookies.txt").exists()
+            || app_data_dir().join("youtube_browser.txt").exists();
+        has_cookies.then_some(Engine::YtDlp)
+    });
+    if let Some(first) = preferred {
+        order.retain(|e| *e != first);
+        order.insert(0, first);
     }
+    // If every engine is marked down, try them all again instead of failing at once
+    let skip_down = !order.iter().all(|e| engine_is_down(*e));
 
-    // 2. SoundCloud v2 (Progressive + HLS MP3 — great for Persian & indie tracks, zero YouTube)
-    match with_budget(45, try_soundcloud_engine(client, track, dest_dir, file_prefix)).await.and_then(check_playable) {
-        Ok(res) => return Ok(res),
-        Err(e) => errors.push(format!("SoundCloud: {e}")),
-    }
-
-    // 3. HiFi-API manifest mirrors (real CDN AAC/FLAC, zero YouTube)
-    match with_budget(20, try_hifi_engine(client, track, quality, dest_dir, file_prefix)).await.and_then(check_playable) {
-        Ok(res) => return Ok(res),
-        Err(e) => errors.push(format!("HiFi: {e}")),
-    }
-
-    // 4. YouTube InnerTube (music.youtube.com + www.youtube.com, prefers AAC/M4A)
-    match with_budget(12, try_innertube_engine(client, yt_source_id, yt_title, quality, dest_dir, file_prefix)).await.and_then(check_playable) {
-        Ok(res) => return Ok(res),
-        Err(e) => errors.push(format!("YouTube: {e}")),
-    }
-
-    // 5. Silent auto-managed yt-dlp direct-to-file + browser cookie recovery
-    match with_budget(60, try_ytdlp_engine(client, yt_source_id, track, proxy, dest_dir, file_prefix)).await.and_then(check_playable) {
-        Ok(res) => return Ok(res),
-        Err(e) => errors.push(format!("yt-dlp: {e}")),
-    }
-
-    // 6. Piped API fallback
-    match with_budget(15, try_piped_engine(client, yt_source_id, yt_title, quality, dest_dir, file_prefix)).await.and_then(check_playable) {
-        Ok(res) => return Ok(res),
-        Err(e) => errors.push(format!("Piped: {e}")),
+    for engine in order {
+        if skip_down && engine_is_down(engine) {
+            errors.push(format!("{}: skipped (failed recently)", engine.label()));
+            continue;
+        }
+        let attempt = match engine {
+            Engine::JioSaavn => {
+                with_budget(12, try_jiosaavn_engine(client, track, quality, dest_dir, file_prefix)).await
+            }
+            Engine::SoundCloud => {
+                with_budget(45, try_soundcloud_engine(client, track, dest_dir, file_prefix)).await
+            }
+            Engine::HiFi => {
+                with_budget(20, try_hifi_engine(client, track, quality, dest_dir, file_prefix)).await
+            }
+            Engine::YouTube => {
+                with_budget(12, try_innertube_engine(client, yt_source_id, yt_title, quality, dest_dir, file_prefix)).await
+            }
+            Engine::YtDlp => {
+                with_budget(60, try_ytdlp_engine(client, yt_source_id, track, proxy, dest_dir, file_prefix)).await
+            }
+            Engine::Piped => {
+                with_budget(15, try_piped_engine(client, yt_source_id, yt_title, quality, dest_dir, file_prefix)).await
+            }
+        };
+        match attempt.and_then(check_playable) {
+            Ok(res) => {
+                mark_engine_good(engine);
+                return Ok(res);
+            }
+            Err(e) => {
+                if looks_like_outage(&e) {
+                    mark_engine_down(engine, 180);
+                }
+                errors.push(format!("{}: {e}", engine.label()));
+            }
+        }
     }
 
     Err(AppError::Spotify(format!(
