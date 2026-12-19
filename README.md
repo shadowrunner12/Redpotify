@@ -1,18 +1,82 @@
-# Redpotify v1.0.0
+<div align="center">
 
-A lightweight, fast, Spotify-style desktop music client built with **Rust + Tauri v2 + Svelte 5** for Windows 11, designed for low RAM usage on older laptops.
+<img src="static/logo.svg" width="96" alt="Redpotify logo" />
 
-## Features
-- **Red, Black & White UI** inspired by Spotify, with **Low-Spec Mode** for older laptops.
-- **Spotify Free Account Sync**: In-app WebView login + `sp_dc` cookie authentication with RFC 6238 TOTP & updatable Pathfinder GraphQL config (Home Feed, Playlists, Liked Songs, Live Search, and real Like/Unlike sync).
-- **Native Rust Audio Engine**: `rodio` + `symphonia` playback with real-time 3-band Equalizer, Seek, Queue, Fisher-Yates Shuffle, and Repeat modes.
-- **Modular Audio Sources & Alternative Match**: Smart track matching via Piped / `yt-dlp` with 1-click manual source override saved permanently in SQLite.
-- **Synced Lyrics**: Time-synced & plain lyrics from LRCLIB with click-to-seek and local SQLite caching.
-- **Offline Downloads**: Download tracks to your Music folder and play directly from disk with zero internet or proxy traffic.
-- **Proxy Manager for Restricted Networks**: System Proxy, Manual HTTP/HTTPS/SOCKS5, Split Proxy (Spotify vs. Audio), and live connection tester.
-- **Windows 11 Integration**: System Tray with minimize-to-tray background playback, hardware media keys (SMTC), right-click context menu, LRU cache limit enforcement, and keyboard shortcuts (`Space`, `Alt+←/→`, `L`, `Q`, `/`).
+# Redpotify | ردپاتیفای
 
-## Building a Windows 11 Release Installer on GitHub
-1. Open the **Actions** tab in GitHub.
-2. Select **Release Windows 11 Installer** and click **Run workflow**.
-3. Download the `.exe` or `.msi` installer from the **Releases** page once complete.
+**پخش‌کنندهٔ موسیقی دسکتاپ، سبک و سریع، با ظاهر اسپاتیفای**
+
+ساخته‌شده با Rust • Tauri v2 • Svelte 5 — مناسب ویندوز ۱۱ و لپ‌تاپ‌های قدیمی
+
+[![Tauri](https://img.shields.io/badge/Tauri-v2-FFC131?logo=tauri&logoColor=white)](#)
+[![Rust](https://img.shields.io/badge/Rust-2021-E50914?logo=rust&logoColor=white)](#)
+[![Svelte](https://img.shields.io/badge/Svelte-5-FF3E00?logo=svelte&logoColor=white)](#)
+[![Platform](https://img.shields.io/badge/Windows-11-0078D4?logo=windows11&logoColor=white)](#)
+[![Release](https://img.shields.io/github/v/release/shadowrunner12/Redpotify?color=E50914)](https://github.com/shadowrunner12/Redpotify/releases)
+
+🇮🇷 فارسی &nbsp;|&nbsp; [🇬🇧 English](README.en.md)
+
+</div>
+
+---
+
+## 📸 تصاویر برنامه
+
+<div align="center">
+<img src="docs/screenshots/home.jpg" width="95%" alt="صفحه اصلی" />
+<br/><br/>
+<img src="docs/screenshots/lyrics.jpg" width="47%" alt="متن آهنگ و اکولایزر" />
+<img src="docs/screenshots/settings.jpg" width="47%" alt="تنظیمات و پروکسی" />
+
+<sub>صفحه اصلی • متن همگام و اکولایزر • تنظیمات و مدیریت پروکسی</sub>
+</div>
+
+> تصاویر بالا نمونهٔ طراحی (Mockup) هستند و ممکن است با ظاهر دقیق نسخهٔ فعلی کمی تفاوت داشته باشند.
+
+<div dir="rtl">
+
+## ✨ ویژگی‌ها
+
+| | |
+|---|---|
+| 🎨 **رابط قرمز، مشکی و سفید** | الهام‌گرفته از اسپاتیفای، با **حالت Low-Spec** برای لپ‌تاپ‌های قدیمی و مصرف رم کم |
+| 🔄 **همگام‌سازی حساب رایگان Spotify** | ورود از طریق WebView داخلی یا کوکی `sp_dc` با TOTP (RFC 6238) و پیکربندی قابل به‌روزرسانی Pathfinder GraphQL؛ فید خانه، پلی‌لیست‌ها، آهنگ‌های لایک‌شده، جستجوی زنده و همگام‌سازی واقعی لایک/آنلایک |
+| 🔊 **موتور صوتی بومی Rust** | پخش با `rodio` و `symphonia`، اکولایزر ۳ باندی زنده، جلو/عقب، صف پخش، شافل Fisher-Yates و حالت‌های تکرار |
+| 🎯 **منابع صوتی ماژولار** | تطبیق هوشمند آهنگ از طریق Piped / `yt-dlp` و امکان انتخاب دستی منبع با یک کلیک، ذخیره‌شده دائمی در SQLite |
+| 🎤 **متن همگام آهنگ** | متن زمان‌دار و ساده از LRCLIB، کلیک برای پرش به خط مورد نظر و کش محلی SQLite |
+| ⬇️ **دانلود آفلاین** | دانلود در پوشهٔ Music و پخش مستقیم از دیسک بدون اینترنت یا پروکسی |
+| 🌐 **مدیریت پروکسی** | پروکسی سیستم، دستی HTTP/HTTPS/SOCKS5، پروکسی تفکیکی (اسپاتیفای در برابر صدا) و تست زندهٔ اتصال |
+| 🪟 **یکپارچگی با ویندوز ۱۱** | System Tray و پخش پس‌زمینه، کلیدهای مدیا (SMTC)، منوی راست‌کلیک، محدودیت کش LRU و میان‌برها: `Space`، `Alt+←/→`، `L`، `Q`، `/` |
+
+## 🛠️ فناوری‌ها
+
+**Backend:** Rust • Tauri v2 • Tokio • Reqwest (rustls, SOCKS) • Rusqlite • Rodio / Symphonia
+**Frontend:** Svelte 5 • TypeScript • Vite • Tailwind CSS • Lucide
+
+## 🚀 ساخت و اجرا
+
+**پیش‌نیاز:** Node.js، Rust (stable) و [پیش‌نیازهای Tauri v2](https://v2.tauri.app/start/prerequisites/)
+
+```bash
+npm install
+npm run tauri dev      # اجرای توسعه
+npm run tauri build    # ساخت نصب‌کننده
+```
+
+### 📦 ساخت نصب‌کنندهٔ ویندوز ۱۱ با GitHub Actions
+
+1. وارد تب **Actions** در گیت‌هاب شوید.
+2. ورک‌فلوی **Release Windows 11 Installer** را انتخاب و روی **Run workflow** بزنید.
+3. پس از اتمام، فایل `.exe` یا `.msi` را از بخش **Releases** دانلود کنید.
+
+## ⚖️ نکتهٔ حقوقی
+
+این پروژه مستقل است و هیچ وابستگی یا تأییدیه‌ای از Spotify ندارد. مسئولیت رعایت قوانین و شرایط استفادهٔ سرویس‌ها بر عهدهٔ کاربر است.
+
+</div>
+
+<div align="center">
+
+⭐ اگر پروژه برایتان مفید بود، ستاره بدهید!
+
+</div>
