@@ -1,7 +1,19 @@
 <script lang="ts">
-  import { CheckCircle2, AlertCircle, Save, Trash2, Wifi, Sliders, DownloadCloud, RefreshCw, Activity } from 'lucide-svelte';
-  import type { AppInfo, AppSettings, CacheStats, EngineDiagnostic, ProxyTestResult, UpdateInfo } from '../types';
-  import { checkForUpdates, clearCache, clearStreamCache, diagnoseAudioEngines, installUpdate, saveSettings, testProxyConnection } from '../api';
+  import { onMount } from 'svelte';
+  import { CheckCircle2, AlertCircle, Save, Trash2, Wifi, Sliders, DownloadCloud, RefreshCw, Activity, Wrench, Copy } from 'lucide-svelte';
+  import type { AppInfo, AppSettings, AudioToolsStatus, CacheStats, EngineDiagnostic, ProxyTestResult, UpdateInfo } from '../types';
+  import {
+    checkForUpdates,
+    clearCache,
+    clearStreamCache,
+    diagnoseAudioEngines,
+    exportDiagnosticReport,
+    getAudioToolsInfo,
+    installUpdate,
+    repairAudioTools,
+    saveSettings,
+    testProxyConnection,
+  } from '../api';
 
   interface Props {
     settings: AppSettings;
@@ -29,18 +41,29 @@
   let saveMessage = $state('');
   let testing = $state(false);
   let testSecondsLeft = $state(20);
-  let testTarget = $state('https://open.spotify.com');
+  let testTarget = $state('https://www.youtube.com');
   let testResult: ProxyTestResult | null = $state(null);
   let checkingUpdate = $state(false);
   let installingUpdate = $state(false);
   let updateInfo: UpdateInfo | null = $state(null);
   let updateError = $state('');
   let runningDiag = $state(false);
+  let repairingTools = $state(false);
+  let toolsStatus: AudioToolsStatus | null = $state(null);
   let diagResults: EngineDiagnostic[] = $state([]);
+  let reportCopyMsg = $state('');
   let streamCacheMessage = $state('');
 
   $effect(() => {
     draft = JSON.parse(JSON.stringify(settings));
+  });
+
+  onMount(async () => {
+    try {
+      toolsStatus = await getAudioToolsInfo();
+    } catch {
+      toolsStatus = null;
+    }
   });
 
   async function handleSave() {
@@ -49,6 +72,7 @@
     try {
       const updated = await saveSettings(draft);
       onSettingsUpdated(updated);
+      toolsStatus = await getAudioToolsInfo();
       saveMessage = 'Settings saved to local SQLite database.';
     } catch (err) {
       saveMessage = `Failed to save: ${String(err)}`;
@@ -68,6 +92,7 @@
     try {
       const updated = await saveSettings(draft);
       onSettingsUpdated(updated);
+      toolsStatus = await getAudioToolsInfo();
       const timeoutPromise = new Promise<ProxyTestResult>((resolve) => {
         timeoutHandle = setTimeout(() => {
           resolve({
@@ -129,15 +154,42 @@
     streamCacheMessage = `Cleared ${count} cached audio file(s).`;
   }
 
-  async function handleRunDiagnostics() {
-    runningDiag = true;
-    diagResults = [];
+  async function handleRepairTools() {
+    repairingTools = true;
+    reportCopyMsg = '';
     try {
       const updated = await saveSettings(draft);
       onSettingsUpdated(updated);
+      toolsStatus = await repairAudioTools();
+      reportCopyMsg = 'Audio tools check & installation finished.';
+    } catch (err) {
+      reportCopyMsg = `Tool repair error: ${String(err)}`;
+    } finally {
+      repairingTools = false;
+    }
+  }
+
+  async function handleRunDiagnostics() {
+    runningDiag = true;
+    diagResults = [];
+    reportCopyMsg = '';
+    try {
+      const updated = await saveSettings(draft);
+      onSettingsUpdated(updated);
+      toolsStatus = await getAudioToolsInfo();
       diagResults = await diagnoseAudioEngines();
     } finally {
       runningDiag = false;
+    }
+  }
+
+  async function handleCopyDiagnosticReport() {
+    try {
+      const report = await exportDiagnosticReport(diagResults);
+      await navigator.clipboard.writeText(report);
+      reportCopyMsg = 'Full diagnostic report copied to clipboard! Paste it to share.';
+    } catch (err) {
+      reportCopyMsg = `Could not copy report: ${String(err)}`;
     }
   }
 </script>
@@ -200,7 +252,7 @@
             class="w-full bg-rp-base border border-rp-border rounded-lg px-3 py-2 text-sm text-white outline-none focus:border-rp-red"
           >
             <option value="socks5">SOCKS5 (V2Ray / Clash)</option>
-            <option value="http">HTTP</option>
+            <option value="http">HTTP (V2Ray HTTP port)</option>
             <option value="https">HTTPS</option>
           </select>
         </label>
@@ -238,7 +290,7 @@
             type="text"
             value={draft.proxy.audio_proxy_url ?? ''}
             oninput={(e) => (draft.proxy.audio_proxy_url = e.currentTarget.value.trim() || null)}
-            placeholder="socks5://127.0.0.1:10808"
+            placeholder="socks5h://127.0.0.1:10808"
             class="w-full bg-rp-base border border-rp-border rounded-lg px-3 py-2 text-sm text-white outline-none focus:border-rp-red"
           />
         </label>
@@ -277,6 +329,94 @@
           </div>
           <div class="opacity-90 mt-0.5">{testResult.message}</div>
         </div>
+      </div>
+    {/if}
+  </section>
+
+  <!-- Audio Engine Diagnostics & Managed Tools -->
+  <section class="rounded-xl bg-rp-surface border border-rp-border p-5 space-y-4">
+    <div class="flex flex-wrap items-center justify-between gap-2">
+      <div class="flex items-center gap-2">
+        <Activity class="w-5 h-5 text-rp-red" />
+        <h2 class="text-base font-bold text-white">Audio Tools & Sources Diagnostics</h2>
+      </div>
+      <div class="flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          onclick={handleRepairTools}
+          disabled={repairingTools || runningDiag}
+          class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-rp-base hover:bg-rp-surfaceHover border border-rp-border disabled:opacity-60 text-xs font-semibold text-white"
+        >
+          <Wrench class="w-3.5 h-3.5 text-rp-red {repairingTools ? 'animate-spin' : ''}" />
+          {repairingTools ? 'Installing FFmpeg/Tools...' : 'Install / Repair Audio Tools'}
+        </button>
+        <button
+          type="button"
+          onclick={handleRunDiagnostics}
+          disabled={runningDiag || repairingTools}
+          class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-rp-red hover:bg-rp-redHover disabled:opacity-60 text-xs font-semibold text-white"
+        >
+          <RefreshCw class="w-3.5 h-3.5 {runningDiag ? 'animate-spin' : ''}" />
+          {runningDiag ? 'Testing All Engines...' : 'Run Audio Diagnostics'}
+        </button>
+        <button
+          type="button"
+          onclick={handleCopyDiagnosticReport}
+          class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-rp-base hover:bg-rp-surfaceHover border border-rp-border text-xs font-semibold text-white"
+        >
+          <Copy class="w-3.5 h-3.5 text-rp-red" />
+          Copy Report
+        </button>
+      </div>
+    </div>
+    <p class="text-xs text-rp-muted">
+      Verifies <span class="text-white font-mono">yt-dlp</span>, <span class="text-white font-mono">deno</span>, <span class="text-white font-mono">ffmpeg</span> (required for DASH M4A & Opus), YouTube cookies, and tests every audio engine over your V2Ray/proxy.
+    </p>
+
+    {#if toolsStatus}
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+        <div class="rounded-lg bg-rp-base border border-rp-border px-3 py-2 flex items-center gap-2">
+          <span class="w-2 h-2 rounded-full shrink-0 {toolsStatus.ytdlp_ready ? 'bg-emerald-400' : 'bg-rp-red'}"></span>
+          <div class="min-w-0"><span class="font-semibold text-white">yt-dlp:</span> <span class="text-rp-muted truncate">{toolsStatus.ytdlp_detail}</span></div>
+        </div>
+        <div class="rounded-lg bg-rp-base border border-rp-border px-3 py-2 flex items-center gap-2">
+          <span class="w-2 h-2 rounded-full shrink-0 {toolsStatus.deno_ready ? 'bg-emerald-400' : 'bg-rp-red'}"></span>
+          <div class="min-w-0"><span class="font-semibold text-white">Deno JS:</span> <span class="text-rp-muted truncate">{toolsStatus.deno_detail}</span></div>
+        </div>
+        <div class="rounded-lg bg-rp-base border border-rp-border px-3 py-2 flex items-center gap-2">
+          <span class="w-2 h-2 rounded-full shrink-0 {toolsStatus.ffmpeg_ready ? 'bg-emerald-400' : 'bg-amber-400'}"></span>
+          <div class="min-w-0"><span class="font-semibold text-white">FFmpeg:</span> <span class="text-rp-muted truncate">{toolsStatus.ffmpeg_detail}</span></div>
+        </div>
+        <div class="rounded-lg bg-rp-base border border-rp-border px-3 py-2 flex items-center gap-2">
+          <span class="w-2 h-2 rounded-full shrink-0 {toolsStatus.cookies_found ? 'bg-emerald-400' : 'bg-rp-muted'}"></span>
+          <div class="min-w-0"><span class="font-semibold text-white">YT Cookies:</span> <span class="text-rp-muted truncate">{toolsStatus.cookies_detail}</span></div>
+        </div>
+        <div class="rounded-lg bg-rp-base border border-rp-border px-3 py-2 sm:col-span-2">
+          <span class="font-semibold text-white">Effective CLI Proxy:</span> <span class="font-mono text-rp-muted">{toolsStatus.effective_proxy}</span>
+        </div>
+      </div>
+    {/if}
+
+    {#if reportCopyMsg}
+      <div class="rounded-lg bg-rp-base border border-rp-red/40 px-3 py-2 text-xs text-emerald-200">{reportCopyMsg}</div>
+    {/if}
+
+    {#if diagResults.length > 0}
+      <div class="space-y-2">
+        {#each diagResults as res}
+          <div class="rounded-lg px-3 py-2 border text-xs flex items-center justify-between gap-3 {res.ok ? 'bg-emerald-950/30 border-emerald-700/50 text-emerald-200' : 'bg-red-950/40 border-rp-red/50 text-red-200'}">
+            <div class="flex items-center gap-2 min-w-0">
+              {#if res.ok}
+                <CheckCircle2 class="w-4 h-4 shrink-0 text-emerald-400" />
+              {:else}
+                <AlertCircle class="w-4 h-4 shrink-0 text-rp-red" />
+              {/if}
+              <span class="font-semibold text-white shrink-0">{res.engine}</span>
+              <span class="opacity-85 truncate" title={res.detail}>{res.detail}</span>
+            </div>
+            <span class="font-mono opacity-75 shrink-0">{res.latency_ms} ms</span>
+          </div>
+        {/each}
       </div>
     {/if}
   </section>
@@ -354,22 +494,6 @@
           <div class="text-xs text-rp-muted">Disables animations & reduces GPU/RAM usage</div>
         </div>
         <input type="checkbox" bind:checked={draft.low_spec_mode} class="accent-rp-red w-4 h-4" />
-      </label>
-
-      <label class="flex items-center justify-between cursor-pointer">
-        <div>
-          <div class="text-sm font-medium text-white">Gapless Playback</div>
-          <div class="text-xs text-rp-muted">Pre-buffer next track for seamless transitions</div>
-        </div>
-        <input type="checkbox" bind:checked={draft.gapless_playback} class="accent-rp-red w-4 h-4" />
-      </label>
-
-      <label class="flex items-center justify-between cursor-pointer">
-        <div>
-          <div class="text-sm font-medium text-white">Normalize Volume</div>
-          <div class="text-xs text-rp-muted">Balance loudness across audio sources</div>
-        </div>
-        <input type="checkbox" bind:checked={draft.normalize_volume} class="accent-rp-red w-4 h-4" />
       </label>
     </div>
   </section>
@@ -449,46 +573,6 @@
           You are on the latest version (v{updateInfo.current_version}).
         </div>
       {/if}
-    {/if}
-  </section>
-
-  <!-- Audio Engine Diagnostics -->
-  <section class="rounded-xl bg-rp-surface border border-rp-border p-5 space-y-4">
-    <div class="flex items-center justify-between gap-2">
-      <div class="flex items-center gap-2">
-        <Activity class="w-5 h-5 text-rp-red" />
-        <h2 class="text-base font-bold text-white">Audio Sources Diagnostics</h2>
-      </div>
-      <button
-        type="button"
-        onclick={handleRunDiagnostics}
-        disabled={runningDiag}
-        class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-rp-red hover:bg-rp-redHover disabled:opacity-60 text-xs font-semibold text-white"
-      >
-        <RefreshCw class="w-3.5 h-3.5 {runningDiag ? 'animate-spin' : ''}" />
-        {runningDiag ? 'Testing Engines...' : 'Run Audio Diagnostics'}
-      </button>
-    </div>
-    <p class="text-xs text-rp-muted">
-      Tests each audio engine separately over your current proxy/VPN to see which sources can stream verified audio.
-    </p>
-    {#if diagResults.length > 0}
-      <div class="space-y-2">
-        {#each diagResults as res}
-          <div class="rounded-lg px-3 py-2 border text-xs flex items-center justify-between gap-3 {res.ok ? 'bg-emerald-950/30 border-emerald-700/50 text-emerald-200' : 'bg-red-950/40 border-rp-red/50 text-red-200'}">
-            <div class="flex items-center gap-2 min-w-0">
-              {#if res.ok}
-                <CheckCircle2 class="w-4 h-4 shrink-0 text-emerald-400" />
-              {:else}
-                <AlertCircle class="w-4 h-4 shrink-0 text-rp-red" />
-              {/if}
-              <span class="font-semibold text-white">{res.engine}</span>
-              <span class="opacity-85 truncate">{res.detail}</span>
-            </div>
-            <span class="font-mono opacity-75 shrink-0">{res.latency_ms} ms</span>
-          </div>
-        {/each}
-      </div>
     {/if}
   </section>
 

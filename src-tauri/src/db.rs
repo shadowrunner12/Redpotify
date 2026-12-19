@@ -466,7 +466,46 @@ impl Database {
         let conn = self.conn.lock().expect("db lock poisoned");
         conn.execute("DELETE FROM cached_tracks", [])?;
         conn.execute("DELETE FROM cached_lyrics", [])?;
+        conn.execute(
+            "DELETE FROM track_source_matches WHERE is_manual_override = 0",
+            [],
+        )?;
         Ok(())
+    }
+
+    pub fn delete_auto_track_match(&self, spotify_id: &str) -> AppResult<()> {
+        let conn = self.conn.lock().expect("db lock poisoned");
+        conn.execute(
+            "DELETE FROM track_source_matches WHERE spotify_id = ?1 AND is_manual_override = 0",
+            params![spotify_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_cached_track(&self, spotify_id: &str) -> Option<SpotifyTrack> {
+        let conn = self.conn.lock().expect("db lock poisoned");
+        let from_recent: Option<String> = conn
+            .query_row(
+                "SELECT payload_json FROM recently_played WHERE spotify_id = ?1",
+                params![spotify_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        if let Some(track) = from_recent.and_then(|s| serde_json::from_str::<SpotifyTrack>(&s).ok()) {
+            return Some(track);
+        }
+        let from_cache: Option<String> = conn
+            .query_row(
+                "SELECT payload_json FROM cached_tracks WHERE spotify_id = ?1",
+                params![spotify_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        from_cache.and_then(|s| serde_json::from_str::<SpotifyTrack>(&s).ok())
     }
 
     pub fn record_recently_played(&self, track: &SpotifyTrack) -> AppResult<()> {

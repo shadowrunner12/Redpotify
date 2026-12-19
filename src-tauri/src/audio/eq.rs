@@ -63,11 +63,14 @@ impl SharedEqState {
 }
 
 /// Simple lightweight 1st-order crossover 3-band EQ (very low CPU for old laptops).
+/// Maintains independent filter state per audio channel so stereo L/R samples never crosstalk.
 pub struct EqSource<S> {
     inner: S,
     eq: Arc<SharedEqState>,
-    low_lp: f32,
-    high_lp: f32,
+    channels: usize,
+    channel_idx: usize,
+    low_lp: Vec<f32>,
+    high_lp: Vec<f32>,
     alpha_low: f32,
     alpha_high: f32,
 }
@@ -78,13 +81,16 @@ where
 {
     pub fn new(inner: S, eq: Arc<SharedEqState>) -> Self {
         let sr = inner.sample_rate().max(8000) as f32;
+        let channels = (inner.channels().max(1) as usize).min(8);
         let alpha_low = 1.0 - (-2.0 * PI * 250.0 / sr).exp();
         let alpha_high = 1.0 - (-2.0 * PI * 4000.0 / sr).exp();
         Self {
             inner,
             eq,
-            low_lp: 0.0,
-            high_lp: 0.0,
+            channels,
+            channel_idx: 0,
+            low_lp: vec![0.0; channels],
+            high_lp: vec![0.0; channels],
             alpha_low,
             alpha_high,
         }
@@ -103,16 +109,21 @@ where
 
     fn next(&mut self) -> Option<f32> {
         let sample = self.inner.next()?;
+        let ch = self.channel_idx;
+        self.channel_idx = (self.channel_idx + 1) % self.channels;
+
         if self.eq.enabled.load(Ordering::Relaxed) == 0 {
             return Some(sample);
         }
 
-        self.low_lp += self.alpha_low * (sample - self.low_lp);
-        self.high_lp += self.alpha_high * (sample - self.high_lp);
+        let low_state = &mut self.low_lp[ch];
+        let high_state = &mut self.high_lp[ch];
+        *low_state += self.alpha_low * (sample - *low_state);
+        *high_state += self.alpha_high * (sample - *high_state);
 
-        let low = self.low_lp;
-        let mid = self.high_lp - self.low_lp;
-        let high = sample - self.high_lp;
+        let low = *low_state;
+        let mid = *high_state - *low_state;
+        let high = sample - *high_state;
 
         let g_low = db_to_gain(self.eq.bass_db_x10.load(Ordering::Relaxed) as f32 / 10.0);
         let g_mid = db_to_gain(self.eq.mid_db_x10.load(Ordering::Relaxed) as f32 / 10.0);
@@ -143,8 +154,9 @@ where
     }
 
     fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
-        self.low_lp = 0.0;
-        self.high_lp = 0.0;
+        self.channel_idx = 0;
+        self.low_lp.fill(0.0);
+        self.high_lp.fill(0.0);
         self.inner.try_seek(pos)
     }
 }

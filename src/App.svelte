@@ -191,17 +191,25 @@
     }
   }
 
+  let playReqId = 0;
+
   async function playTrack(track: SpotifyTrack, context?: SpotifyTrack[]) {
+    const reqId = ++playReqId;
     currentTrack = track;
     playbackError = '';
     playback = { ...playback, is_loading: true };
     loadLyricsFor(track);
     try {
-      playback = await playerPlayTrack(track, context);
-      queue = await queueGet();
+      const nextState = await playerPlayTrack(track, context);
+      if (reqId === playReqId) {
+        playback = nextState;
+        queue = await queueGet();
+      }
     } catch (err) {
-      playback = { ...playback, is_loading: false, is_playing: false };
-      playbackError = String(err);
+      if (reqId === playReqId) {
+        playback = { ...playback, is_loading: false, is_playing: false };
+        playbackError = String(err);
+      }
     }
   }
 
@@ -620,11 +628,22 @@
       {queue}
       onClose={() => (queueOpen = false)}
       onJump={async (idx) => {
-        const t = await queueJump(idx);
-        queue = await queueGet();
-        if (t) {
-          currentTrack = t;
-          loadLyricsFor(t);
+        const reqId = ++playReqId;
+        playbackError = '';
+        playback = { ...playback, is_loading: true };
+        try {
+          const t = await queueJump(idx);
+          queue = await queueGet();
+          if (t && reqId === playReqId) {
+            currentTrack = t;
+            loadLyricsFor(t);
+            playback = await playerGetState();
+          }
+        } catch (err) {
+          if (reqId === playReqId) {
+            playback = { ...playback, is_loading: false, is_playing: false };
+            playbackError = String(err);
+          }
         }
       }}
       onRemove={async (idx) => {

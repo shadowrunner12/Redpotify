@@ -1,4 +1,4 @@
-use crate::config::{ProxyConfig, ProxyMode};
+use crate::config::{detect_system_proxy_url, normalize_remote_dns_proxy, ProxyConfig, ProxyMode};
 use crate::error::{AppError, AppResult};
 use reqwest::{Client, Proxy};
 use serde::Serialize;
@@ -35,10 +35,20 @@ pub fn build_http_client(cfg: &ProxyConfig, target: ProxyTarget) -> AppResult<Cl
         ProxyMode::None => {
             builder = builder.no_proxy();
         }
-        ProxyMode::System => {}
+        ProxyMode::System => {
+            if let Some(sys_url) = detect_system_proxy_url() {
+                if let Ok(proxy) = Proxy::all(&sys_url) {
+                    builder = builder.proxy(proxy);
+                }
+            }
+        }
         ProxyMode::Manual => {
             let proxy_url = if target == ProxyTarget::AudioSource && cfg.split_proxy {
-                cfg.audio_proxy_url.clone()
+                cfg.audio_proxy_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(normalize_remote_dns_proxy)
             } else {
                 cfg.manual_proxy_url()
             };
@@ -58,7 +68,12 @@ pub fn build_http_client(cfg: &ProxyConfig, target: ProxyTarget) -> AppResult<Cl
 
 pub async fn test_connection(cfg: &ProxyConfig, target_url: &str) -> ProxyTestResult {
     let start = Instant::now();
-    let client = match build_http_client(cfg, ProxyTarget::Spotify) {
+    let target_kind = if target_url.to_ascii_lowercase().contains("spotify.com") {
+        ProxyTarget::Spotify
+    } else {
+        ProxyTarget::AudioSource
+    };
+    let client = match build_http_client(cfg, target_kind) {
         Ok(c) => c,
         Err(err) => {
             return ProxyTestResult {

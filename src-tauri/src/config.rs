@@ -53,6 +53,94 @@ impl Default for ProxyConfig {
     }
 }
 
+/// Upgrade `socks5://` to `socks5h://` so DNS resolves remotely through V2Ray/Clash
+/// rather than leaking to local ISP DNS (which is poisoned on restricted networks).
+pub fn normalize_remote_dns_proxy(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("socks5://") {
+        format!("socks5h://{rest}")
+    } else if !trimmed.is_empty() && !trimmed.contains("://") {
+        format!("http://{trimmed}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Parse a Windows `ProxyServer` registry value (e.g. `127.0.0.1:10809` or `http=127.0.0.1:10809;https=...`).
+pub fn parse_windows_proxy_server(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if !trimmed.contains('=') {
+        return Some(normalize_remote_dns_proxy(trimmed));
+    }
+    let mut https_val = None;
+    let mut http_val = None;
+    let mut socks_val = None;
+    for part in trimmed.split(';') {
+        if let Some((k, v)) = part.split_once('=') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            if val.is_empty() {
+                continue;
+            }
+            match key.as_str() {
+                "https" => https_val = Some(format!("http://{}", val.trim_start_matches("http://").trim_start_matches("https://"))),
+                "http" => http_val = Some(format!("http://{}", val.trim_start_matches("http://"))),
+                "socks" | "socks5" => socks_val = Some(format!("socks5h://{}", val.trim_start_matches("socks5://").trim_start_matches("socks5h://").trim_start_matches("socks://"))),
+                _ => {}
+            }
+        }
+    }
+    https_val.or(http_val).or(socks_val)
+}
+
+pub fn detect_system_proxy_url() -> Option<String> {
+    for key in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
+        if let Ok(val) = std::env::var(key) {
+            let t = val.trim();
+            if !t.is_empty() {
+                return Some(normalize_remote_dns_proxy(t));
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut cmd = std::process::Command::new("reg");
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+        ]);
+        if let Ok(out) = cmd.output() {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let mut enabled = false;
+                let mut server: Option<String> = None;
+                for line in text.lines() {
+                    let l = line.trim();
+                    if l.starts_with("ProxyEnable") && (l.ends_with("0x1") || l.ends_with(" 1")) {
+                        enabled = true;
+                    } else if l.starts_with("ProxyServer") {
+                        if let Some(val) = l.split("REG_SZ").nth(1) {
+                            server = parse_windows_proxy_server(val);
+                        }
+                    }
+                }
+                if enabled {
+                    return server;
+                }
+            }
+        }
+    }
+
+    None
+}
+
 impl ProxyConfig {
     pub fn manual_proxy_url(&self) -> Option<String> {
         if self.mode != ProxyMode::Manual || self.host.trim().is_empty() || self.port == 0 {
@@ -69,6 +157,27 @@ impl ProxyConfig {
             _ => String::new(),
         };
         Some(format!("{scheme}://{auth}{}:{}", self.host.trim(), self.port))
+    }
+
+    /// Effective proxy URL for external CLI tools (`yt-dlp`, `deno`, `ffmpeg` downloads):
+    /// - `None` mode -> `Some("")` (explicitly disables system proxy in `yt-dlp`)
+    /// - `System` mode -> detected Windows / env proxy URL (or `None` to let child inherit OS)
+    /// - `Manual` mode -> split audio proxy URL (normalized to `socks5h://`) or manual proxy URL
+    pub fn effective_cli_proxy_arg(&self) -> Option<String> {
+        match self.mode {
+            ProxyMode::None => Some(String::new()),
+            ProxyMode::System => detect_system_proxy_url(),
+            ProxyMode::Manual => {
+                if self.split_proxy {
+                    match self.audio_proxy_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        Some(raw) => Some(normalize_remote_dns_proxy(raw)),
+                        None => Some(String::new()),
+                    }
+                } else {
+                    self.manual_proxy_url()
+                }
+            }
+        }
     }
 
     /// WebView2 proxy_url only accepts http:// or socks5:// (not socks5h://).

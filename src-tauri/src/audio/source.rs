@@ -1,5 +1,4 @@
-#![allow(dead_code)]
-use crate::config::{app_data_dir, AudioQuality, ProxyConfig, ProxyMode};
+use crate::config::{app_data_dir, AudioQuality, ProxyConfig};
 use crate::error::{AppError, AppResult};
 use crate::spotify::models::SpotifyTrack;
 use reqwest::Client;
@@ -9,7 +8,7 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
@@ -34,12 +33,25 @@ pub struct ResolvedStream {
     pub user_agent: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineDiagnostic {
     pub engine: String,
     pub ok: bool,
     pub latency_ms: u64,
     pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AudioToolsStatus {
+    pub ytdlp_ready: bool,
+    pub ytdlp_detail: String,
+    pub deno_ready: bool,
+    pub deno_detail: String,
+    pub ffmpeg_ready: bool,
+    pub ffmpeg_detail: String,
+    pub cookies_found: bool,
+    pub cookies_detail: String,
+    pub effective_proxy: String,
 }
 
 const PIPED_INSTANCES: &[&str] = &[
@@ -81,6 +93,7 @@ struct CachedSoundCloudClientId {
 static VISITOR_CACHE: OnceLock<RwLock<Option<CachedVisitorData>>> = OnceLock::new();
 static HIFI_CACHE: OnceLock<RwLock<Option<CachedHifiHosts>>> = OnceLock::new();
 static SC_CLIENT_CACHE: OnceLock<RwLock<Option<CachedSoundCloudClientId>>> = OnceLock::new();
+static YTDLP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn visitor_cache() -> &'static RwLock<Option<CachedVisitorData>> {
     VISITOR_CACHE.get_or_init(|| RwLock::new(None))
@@ -194,7 +207,7 @@ pub fn is_valid_audio_file(path: &Path) -> bool {
     is_valid_audio_magic(&header[..n])
 }
 
-/// P0-4: Remove leftover .part files and any corrupt/non-audio files in stream_cache on startup.
+/// P0-4: Remove leftover .part/_tmp files and any corrupt or undecodable files in stream_cache on startup.
 pub fn cleanup_corrupt_stream_cache() {
     let cache_dir = app_data_dir().join("stream_cache");
     let Ok(entries) = std::fs::read_dir(&cache_dir) else {
@@ -205,12 +218,14 @@ pub fn cleanup_corrupt_stream_cache() {
         if !path.is_file() {
             continue;
         }
-        let is_part = path
+        let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let is_temp = path
             .extension()
             .and_then(|e| e.to_str())
             .map(|e| e.eq_ignore_ascii_case("part"))
-            .unwrap_or(false);
-        if is_part || !is_valid_audio_file(&path) {
+            .unwrap_or(false)
+            || fname.contains("_ytdlp_t");
+        if is_temp || !is_valid_audio_file(&path) || !is_decodable(&path) {
             let _ = std::fs::remove_file(&path);
         }
     }
@@ -242,8 +257,21 @@ pub fn mime_to_ext(mime: &str) -> &'static str {
         "ogg"
     } else if lower.contains("webm") {
         "webm"
+    } else if lower.contains("wav") {
+        "wav"
     } else {
         "m4a"
+    }
+}
+
+pub fn ext_to_mime(ext: &str) -> &'static str {
+    match ext.to_ascii_lowercase().as_str() {
+        "flac" => "audio/flac",
+        "mp3" => "audio/mpeg",
+        "ogg" | "oga" => "audio/ogg",
+        "webm" => "audio/webm",
+        "wav" => "audio/wav",
+        _ => "audio/mp4",
     }
 }
 
@@ -690,7 +718,7 @@ async fn try_hifi_engine(
             };
             scored.push((sc, tid, title.to_string(), artist.to_string()));
         }
-        scored.sort_by(|a, b| b.0.cmp(&a.0));
+        scored.sort_by_key(|a| std::cmp::Reverse(a.0));
 
         for (_, tid, title, artist) in scored.into_iter().take(2) {
             let track_url = format!("{base}/track/?id={tid}&quality={hifi_quality}");
@@ -844,7 +872,7 @@ async fn try_soundcloud_engine(
             scored.push((sc, item));
         }
     }
-    scored.sort_by(|a, b| b.0.cmp(&a.0));
+    scored.sort_by_key(|a| std::cmp::Reverse(a.0));
 
     let mut last_err = "no free mp3/hls stream".to_string();
     for (_, item) in scored.into_iter().take(8) {
@@ -993,7 +1021,7 @@ async fn try_jiosaavn_engine(
             scored.push((sc, song));
         }
     }
-    scored.sort_by(|a, b| b.0.cmp(&a.0));
+    scored.sort_by_key(|a| std::cmp::Reverse(a.0));
 
     let preferred_bitrate = match quality {
         AudioQuality::Low => "96",
@@ -1311,10 +1339,11 @@ async fn search_innertube(client: &Client, query: &str) -> Vec<AudioCandidate> {
 pub async fn search_candidates(
     client: &Client,
     track: &SpotifyTrack,
+    proxy: &ProxyConfig,
 ) -> AppResult<Vec<AudioCandidate>> {
     let query = format!("{} - {} audio", track.artists.join(" "), track.name);
 
-    let mut yt_items = tokio::time::timeout(Duration::from_secs(6), search_innertube(client, &query))
+    let mut yt_items = tokio::time::timeout(Duration::from_secs(7), search_innertube(client, &query))
         .await
         .unwrap_or_default();
     if !yt_items.is_empty() {
@@ -1322,7 +1351,28 @@ pub async fn search_candidates(
         return Ok(yt_items);
     }
 
-    if let Ok(mut items) = search_with_ytdlp(&query) {
+    for base in PIPED_INSTANCES.iter().take(2) {
+        let url = format!(
+            "{base}/search?q={}&filter=music_songs",
+            urlencoding::encode(&query)
+        );
+        if let Ok(resp) = client.get(&url).timeout(Duration::from_secs(5)).send().await {
+            if resp.status().is_success() {
+                if let Ok(json) = resp.json::<Value>().await {
+                    let mut items = parse_piped_search(&json);
+                    if !items.is_empty() {
+                        items.sort_by_key(|c| -score_candidate(track, c));
+                        return Ok(items);
+                    }
+                }
+            }
+        }
+    }
+
+    let proxy_arg = proxy.effective_cli_proxy_arg();
+    if let Ok(Ok(mut items)) =
+        tokio::task::spawn_blocking(move || search_with_ytdlp(&query, proxy_arg)).await
+    {
         if !items.is_empty() {
             items.sort_by_key(|c| -score_candidate(track, c));
             return Ok(items);
@@ -1374,15 +1424,113 @@ fn deno_managed_path() -> PathBuf {
     app_data_dir().join("bin").join(bin_name)
 }
 
-/// yt-dlp needs a JavaScript runtime to solve YouTube challenges. Download Deno next to yt-dlp (Windows only).
-async fn ensure_deno_binary(client: &Client) -> Option<PathBuf> {
+fn ffmpeg_managed_path() -> PathBuf {
+    let bin_name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+    app_data_dir().join("bin").join(bin_name)
+}
+
+fn apply_proxy_env(cmd: &mut Command, proxy_arg: &Option<String>) {
+    match proxy_arg.as_deref() {
+        Some("") => {
+            for k in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"] {
+                cmd.env_remove(k);
+            }
+        }
+        Some(p) => {
+            for k in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"] {
+                cmd.env(k, p);
+            }
+        }
+        None => {}
+    }
+}
+
+fn find_deno_binary() -> Option<PathBuf> {
     let managed = deno_managed_path();
     if managed.metadata().map(|m| m.len() > 10_000_000).unwrap_or(false) {
         return Some(managed);
     }
+    let mut probe = Command::new("deno");
+    apply_no_window(&mut probe);
+    if probe.arg("--version").output().map(|o| o.status.success()).unwrap_or(false) {
+        return Some(PathBuf::from("deno"));
+    }
+    None
+}
+
+fn find_ffmpeg_binary() -> Option<PathBuf> {
+    let managed = ffmpeg_managed_path();
+    if managed.metadata().map(|m| m.len() > 5_000_000).unwrap_or(false) {
+        return Some(managed);
+    }
+    let mut probe = Command::new("ffmpeg");
+    apply_no_window(&mut probe);
+    if probe.arg("-version").output().map(|o| o.status.success()).unwrap_or(false) {
+        return Some(PathBuf::from("ffmpeg"));
+    }
+    None
+}
+
+fn extract_zip_archive(zip_path: &Path, dest_dir: &Path) -> bool {
+    let _ = std::fs::create_dir_all(dest_dir);
+    // Windows 10/11 includes `tar.exe` which extracts large ZIPs 10x faster than PowerShell Expand-Archive
+    let mut tar_cmd = Command::new("tar");
+    apply_no_window(&mut tar_cmd);
+    tar_cmd.arg("-xf").arg(zip_path).arg("-C").arg(dest_dir);
+    let tar_ok = tar_cmd.output().map(|o| o.status.success()).unwrap_or(false);
+    if tar_ok {
+        return true;
+    }
+
+    #[cfg(windows)]
+    {
+        let zip_arg = zip_path.to_string_lossy().replace('\'', "''");
+        let dir_arg = dest_dir.to_string_lossy().replace('\'', "''");
+        let mut ps = Command::new("powershell");
+        apply_no_window(&mut ps);
+        ps.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &format!("Expand-Archive -LiteralPath '{zip_arg}' -DestinationPath '{dir_arg}' -Force"),
+        ]);
+        if ps.output().map(|o| o.status.success()).unwrap_or(false) {
+            return true;
+        }
+    }
+
+    tar_ok
+}
+
+fn find_file_recursive(dir: &Path, target_name: &str) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            if let Some(found) = find_file_recursive(&p, target_name) {
+                return Some(found);
+            }
+        } else if p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.eq_ignore_ascii_case(target_name))
+            .unwrap_or(false)
+        {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// yt-dlp needs a JavaScript runtime to solve YouTube challenges. Download Deno next to yt-dlp (Windows).
+async fn ensure_deno_binary(client: &Client) -> Option<PathBuf> {
+    if let Some(existing) = find_deno_binary() {
+        return Some(existing);
+    }
     if !cfg!(windows) {
         return None;
     }
+    let managed = deno_managed_path();
     let url = "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip";
     let resp = client
         .get(url)
@@ -1402,26 +1550,105 @@ async fn ensure_deno_binary(client: &Client) -> Option<PathBuf> {
     let zip_path = bin_dir.join("deno.zip");
     std::fs::write(&zip_path, &bytes).ok()?;
 
-    let zip_arg = zip_path.to_string_lossy().to_string();
-    let dir_arg = bin_dir.to_string_lossy().to_string();
-    let unpacked = tokio::task::spawn_blocking(move || {
-        let mut cmd = Command::new("powershell");
-        apply_no_window(&mut cmd);
-        cmd.args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            &format!("Expand-Archive -LiteralPath '{zip_arg}' -DestinationPath '{dir_arg}' -Force"),
-        ]);
-        cmd.output().map(|o| o.status.success()).unwrap_or(false)
-    })
-    .await
-    .unwrap_or(false);
+    let zip_clone = zip_path.clone();
+    let bin_clone = bin_dir.clone();
+    let unpacked = tokio::task::spawn_blocking(move || extract_zip_archive(&zip_clone, &bin_clone))
+        .await
+        .unwrap_or(false);
     let _ = std::fs::remove_file(&zip_path);
     if unpacked && managed.exists() {
         Some(managed)
     } else {
         None
+    }
+}
+
+/// Auto-manage `ffmpeg.exe` on Windows so `yt-dlp` can remux YouTube DASH M4A, HLS AAC, and convert WebM/Ogg Opus.
+async fn ensure_ffmpeg_binary(client: &Client) -> Option<PathBuf> {
+    if let Some(existing) = find_ffmpeg_binary() {
+        return Some(existing);
+    }
+    if !cfg!(windows) {
+        return None;
+    }
+    let managed = ffmpeg_managed_path();
+    let url = "https://github.com/yt-dlp/FFmpeg-Builds/releases/latest/download/ffmpeg-master-latest-win64-gpl.zip";
+    let resp = client
+        .get(url)
+        .timeout(Duration::from_secs(420))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        append_diag_log(&format!("ffmpeg download failed: HTTP {}", resp.status().as_u16()));
+        return None;
+    }
+    let bytes = resp.bytes().await.ok()?;
+    if bytes.len() < 15_000_000 {
+        append_diag_log(&format!("ffmpeg download too small: {} bytes", bytes.len()));
+        return None;
+    }
+    let bin_dir = managed.parent()?.to_path_buf();
+    std::fs::create_dir_all(&bin_dir).ok()?;
+    let zip_path = bin_dir.join("ffmpeg_dl.zip");
+    let extract_dir = bin_dir.join("ffmpeg_extract_tmp");
+    let _ = std::fs::remove_dir_all(&extract_dir);
+    std::fs::write(&zip_path, &bytes).ok()?;
+
+    let zip_clone = zip_path.clone();
+    let ext_clone = extract_dir.clone();
+    let bin_clone = bin_dir.clone();
+    let installed = tokio::task::spawn_blocking(move || {
+        let ok = extract_zip_archive(&zip_clone, &ext_clone);
+        let _ = std::fs::remove_file(&zip_clone);
+        if !ok {
+            let _ = std::fs::remove_dir_all(&ext_clone);
+            return false;
+        }
+        for exe_name in ["ffmpeg.exe", "ffprobe.exe"] {
+            if let Some(found) = find_file_recursive(&ext_clone, exe_name) {
+                let target = bin_clone.join(exe_name);
+                let _ = std::fs::remove_file(&target);
+                let _ = std::fs::rename(&found, &target).or_else(|_| std::fs::copy(&found, &target).map(|_| ()));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&ext_clone);
+        bin_clone.join("ffmpeg.exe").exists()
+    })
+    .await
+    .unwrap_or(false);
+
+    if installed && managed.exists() {
+        append_diag_log("ffmpeg.exe installed successfully into managed bin directory");
+        Some(managed)
+    } else {
+        append_diag_log("ffmpeg.exe extraction failed");
+        None
+    }
+}
+
+fn spawn_background_tool_fetches(client: &Client) {
+    if find_deno_binary().is_none() {
+        static DENO_FETCH_STARTED: AtomicBool = AtomicBool::new(false);
+        if !DENO_FETCH_STARTED.swap(true, Ordering::SeqCst) {
+            let c = client.clone();
+            tokio::spawn(async move {
+                if ensure_deno_binary(&c).await.is_none() {
+                    DENO_FETCH_STARTED.store(false, Ordering::SeqCst);
+                }
+            });
+        }
+    }
+    if find_ffmpeg_binary().is_none() {
+        static FFMPEG_FETCH_STARTED: AtomicBool = AtomicBool::new(false);
+        if !FFMPEG_FETCH_STARTED.swap(true, Ordering::SeqCst) {
+            let c = client.clone();
+            tokio::spawn(async move {
+                if ensure_ffmpeg_binary(&c).await.is_none() {
+                    FFMPEG_FETCH_STARTED.store(false, Ordering::SeqCst);
+                }
+            });
+        }
     }
 }
 
@@ -1451,7 +1678,6 @@ async fn ensure_ytdlp_binary(client: &Client) -> Option<PathBuf> {
     if fresh {
         return Some(managed);
     }
-    // YouTube changes often, so the managed copy is refreshed every few days
     if let Some(path) = download_ytdlp(client).await {
         return Some(path);
     }
@@ -1485,6 +1711,11 @@ async fn download_ytdlp(client: &Client) -> Option<PathBuf> {
     }
     let tmp = dest.with_extension("new");
     std::fs::write(&tmp, &bytes).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755));
+    }
     if std::fs::rename(&tmp, &dest).is_err() {
         let _ = std::fs::remove_file(&tmp);
         return None;
@@ -1492,20 +1723,25 @@ async fn download_ytdlp(client: &Client) -> Option<PathBuf> {
     Some(dest)
 }
 
-fn search_with_ytdlp(query: &str) -> AppResult<Vec<AudioCandidate>> {
+fn search_with_ytdlp(query: &str, proxy_arg: Option<String>) -> AppResult<Vec<AudioCandidate>> {
     let Some(bin) = find_ytdlp_binary() else {
         return Ok(Vec::new());
     };
     let mut cmd = Command::new(bin);
     apply_no_window(&mut cmd);
-    let output = cmd
-        .args([
-            "--flat-playlist",
-            "--dump-json",
-            "--no-warnings",
-            &format!("ytsearch6:{query}"),
-        ])
-        .output()?;
+    apply_proxy_env(&mut cmd, &proxy_arg);
+    cmd.args([
+        "--flat-playlist",
+        "--dump-json",
+        "--no-warnings",
+        "--socket-timeout",
+        "10",
+    ]);
+    if let Some(ref p) = proxy_arg {
+        cmd.args(["--proxy", p]);
+    }
+    cmd.arg(format!("ytsearch6:{query}"));
+    let output = cmd.output()?;
 
     if !output.status.success() {
         return Ok(Vec::new());
@@ -1534,6 +1770,107 @@ fn search_with_ytdlp(query: &str) -> AppResult<Vec<AudioCandidate>> {
     Ok(items)
 }
 
+/// Inspect `youtube_cookies.txt` (without ever exposing cookie secret values) and auto-convert
+/// Cookie-Editor JSON exports into Netscape `cookies.txt` format if needed.
+fn prepare_and_inspect_youtube_cookies() -> (Option<PathBuf>, String) {
+    let raw_path = app_data_dir().join("youtube_cookies.txt");
+    let Ok(content) = std::fs::read_to_string(&raw_path) else {
+        return (None, "Not found (using cookie-free clients)".to_string());
+    };
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return (None, "youtube_cookies.txt is empty".to_string());
+    }
+    let is_json = trimmed.starts_with('[');
+
+    // Auto-convert JSON array cookies (e.g. from Cookie-Editor default JSON export) into Netscape format
+    let netscape_text = if is_json {
+        let Ok(arr) = serde_json::from_str::<Vec<Value>>(trimmed) else {
+            return (None, "Invalid JSON in youtube_cookies.txt (export as Netscape format)".to_string());
+        };
+        let mut lines = vec!["# Netscape HTTP Cookie File".to_string()];
+        for obj in arr {
+            let Some(domain) = obj.get("domain").and_then(Value::as_str) else { continue };
+            let Some(name) = obj.get("name").and_then(Value::as_str) else { continue };
+            let Some(value) = obj.get("value").and_then(Value::as_str) else { continue };
+            let include_sub = if domain.starts_with('.') { "TRUE" } else { "FALSE" };
+            let path = obj.get("path").and_then(Value::as_str).unwrap_or("/");
+            let secure = if obj.get("secure").and_then(Value::as_bool).unwrap_or(true) {
+                "TRUE"
+            } else {
+                "FALSE"
+            };
+            let expiry = obj
+                .get("expirationDate")
+                .and_then(Value::as_f64)
+                .map(|v| v as i64)
+                .unwrap_or(0)
+                .max(0);
+            lines.push(format!("{domain}\t{include_sub}\t{path}\t{secure}\t{expiry}\t{name}\t{value}"));
+        }
+        let converted = lines.join("\n") + "\n";
+        let conv_path = app_data_dir().join("youtube_cookies_netscape.txt");
+        let _ = std::fs::write(&conv_path, &converted);
+        converted
+    } else {
+        content
+    };
+
+    let active_path = if is_json {
+        app_data_dir().join("youtube_cookies_netscape.txt")
+    } else {
+        raw_path
+    };
+
+    let now_ts = chrono::Utc::now().timestamp();
+    let mut yt_count = 0usize;
+    let mut has_auth = false;
+    let mut expired_auth = false;
+
+    for line in netscape_text.lines() {
+        let l = line.trim();
+        if l.is_empty() || (l.starts_with('#') && !l.starts_with("#HttpOnly_")) {
+            continue;
+        }
+        let clean = l.strip_prefix("#HttpOnly_").unwrap_or(l);
+        let cols: Vec<&str> = clean.split('\t').collect();
+        if cols.len() < 7 {
+            continue;
+        }
+        let domain = cols[0];
+        let expiry: i64 = cols[4].parse().unwrap_or(0);
+        let name = cols[5];
+        if domain.contains("youtube.com") || domain.contains("google.com") {
+            yt_count += 1;
+            if matches!(
+                name,
+                "SID" | "__Secure-1PSID" | "__Secure-3PSID" | "LOGIN_INFO" | "__Secure-1PSIDTS"
+            ) {
+                if expiry > 0 && expiry < now_ts {
+                    expired_auth = true;
+                } else {
+                    has_auth = true;
+                }
+            }
+        }
+    }
+
+    if yt_count == 0 {
+        return (
+            None,
+            "No YouTube/Google tab-separated entries found (re-export in Netscape format)".to_string(),
+        );
+    }
+    let detail = if has_auth {
+        format!("{yt_count} entries · Logged-in session cookies present")
+    } else if expired_auth {
+        format!("{yt_count} entries · WARNING: Auth cookies appear expired")
+    } else {
+        format!("{yt_count} entries · WARNING: Logged-out cookies (no SID/__Secure-1PSID)")
+    };
+    (Some(active_path), detail)
+}
+
 fn pick_best_innertube_audio(json: &Value, quality: &AudioQuality) -> Option<(String, String)> {
     let formats = json
         .pointer("/streamingData/adaptiveFormats")
@@ -1547,7 +1884,8 @@ fn pick_best_innertube_audio(json: &Value, quality: &AudioQuality) -> Option<(St
     let mut best: Option<(u64, String, String)> = None;
     for fmt in formats {
         let mime = fmt.get("mimeType").and_then(Value::as_str).unwrap_or("");
-        if !mime.starts_with("audio/") {
+        // Symphonia decodes AAC/MP4, MP3, and Ogg Vorbis, NOT WebM/Opus
+        if !mime.starts_with("audio/") || mime.contains("opus") || mime.contains("webm") {
             continue;
         }
         let Some(url) = fmt.get("url").and_then(Value::as_str).filter(|u| !u.is_empty()) else {
@@ -1559,8 +1897,7 @@ fn pick_best_innertube_audio(json: &Value, quality: &AudioQuality) -> Option<(St
             .and_then(Value::as_u64)
             .unwrap_or(128_000);
         let dist = bitrate.abs_diff(target_bitrate);
-        // Strongly prefer AAC/M4A over WebM/Opus for maximum symphonia compatibility
-        let format_bonus = if mime.contains("audio/mp4") { 0 } else { 500_000 };
+        let format_bonus = if mime.contains("audio/mp4") { 0 } else { 250_000 };
         let rank = dist + format_bonus;
         if best.as_ref().map(|b| rank < b.0).unwrap_or(true) {
             best = Some((rank, url.to_string(), mime.to_string()));
@@ -1609,6 +1946,29 @@ async fn try_innertube_engine(
             }),
         ),
         (
+            "IOS",
+            "5",
+            "21.26.4",
+            "com.google.ios.youtube/21.26.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+            serde_json::json!({
+                "context": {
+                    "client": {
+                        "clientName": "IOS",
+                        "clientVersion": "21.26.4",
+                        "deviceMake": "Apple",
+                        "deviceModel": "iPhone16,2",
+                        "osName": "iPhone",
+                        "osVersion": "18.3.2.22D82",
+                        "hl": "en",
+                        "gl": "US"
+                    }
+                },
+                "videoId": source_id,
+                "contentCheckOk": true,
+                "racyCheckOk": true
+            }),
+        ),
+        (
             "ANDROID",
             "3",
             "21.26.364",
@@ -1623,29 +1983,6 @@ async fn try_innertube_engine(
                         "androidSdkVersion": 35,
                         "osName": "Android",
                         "osVersion": "15",
-                        "hl": "en",
-                        "gl": "US"
-                    }
-                },
-                "videoId": source_id,
-                "contentCheckOk": true,
-                "racyCheckOk": true
-            }),
-        ),
-        (
-            "IOS",
-            "5",
-            "21.26.4",
-            "com.google.ios.youtube/21.26.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
-            serde_json::json!({
-                "context": {
-                    "client": {
-                        "clientName": "IOS",
-                        "clientVersion": "21.26.4",
-                        "deviceMake": "Apple",
-                        "deviceModel": "iPhone16,2",
-                        "osName": "iPhone",
-                        "osVersion": "18.3.2.22D82",
                         "hl": "en",
                         "gl": "US"
                     }
@@ -1686,7 +2023,7 @@ async fn try_innertube_engine(
                         if let Some((url, mime)) = pick_best_innertube_audio(&json, quality) {
                             let stream = ResolvedStream {
                                 url,
-                                provider: "youtube".to_string(),
+                                provider: format!("youtube ({name})"),
                                 source_id: source_id.to_string(),
                                 title: title.to_string(),
                                 mime_type: mime.clone(),
@@ -1695,7 +2032,14 @@ async fn try_innertube_engine(
                             let ext = mime_to_ext(&mime);
                             let dest = dest_dir.join(format!("{file_prefix}_yt_{source_id}.{ext}"));
                             match stream_url_to_verified_file(client, &stream, &dest).await {
-                                Ok(size) => return Ok((stream, dest, size)),
+                                Ok(size) => {
+                                    if is_decodable(&dest) {
+                                        return Ok((stream, dest, size));
+                                    }
+                                    let _ = std::fs::remove_file(&dest);
+                                    last_status = format!("{name}:undecodable container");
+                                    continue;
+                                }
                                 Err(e) => {
                                     last_status = format!("{name}:cdn {e}");
                                     continue;
@@ -1723,79 +2067,392 @@ async fn try_innertube_engine(
     Err(last_status)
 }
 
+/// Transcode an undecodable container (such as WebM/Opus, Ogg/Opus, or raw DASH/HLS M4A) into standard MP3 using FFmpeg.
+fn transcode_to_mp3_with_ffmpeg(ffmpeg_bin: &Path, input_path: &Path, output_mp3: &Path) -> bool {
+    let _ = std::fs::remove_file(output_mp3);
+    let mut cmd = Command::new(ffmpeg_bin);
+    apply_no_window(&mut cmd);
+    cmd.args(["-y", "-v", "error", "-i"])
+        .arg(input_path)
+        .args(["-vn", "-acodec", "libmp3lame", "-q:a", "2"])
+        .arg(output_mp3);
+    if cmd.output().map(|o| o.status.success()).unwrap_or(false)
+        && is_valid_audio_file(output_mp3)
+        && is_decodable(output_mp3)
+    {
+        return true;
+    }
+    let _ = std::fs::remove_file(output_mp3);
+    false
+}
+
+/// Run `yt-dlp` into a unique temp file with `%(ext)s`, verify both magic bytes AND `rodio` decodability
+/// (auto-remuxing/transcoding via `ffmpeg` when available), and return `(final_path, mime_type, size_bytes)`.
+#[allow(clippy::too_many_arguments)]
 async fn run_ytdlp_to_file(
     bin: PathBuf,
     vid_or_search: String,
-    dest_path: PathBuf,
+    dest_dir: PathBuf,
+    final_stem: String,
+    is_soundcloud: bool,
     proxy_arg: Option<String>,
+    use_remote_ejs: bool,
     extra_args: Vec<String>,
-) -> Result<u64, String> {
-    let part_path = dest_path.with_extension("part");
-    let part_str = part_path.to_string_lossy().to_string();
-    let part_clone = part_path.clone();
+) -> Result<(PathBuf, String, u64), String> {
+    let seq = YTDLP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp_prefix = format!("{final_stem}_ytdlp_t{seq}");
+    let out_tmpl = dest_dir
+        .join(format!("{temp_prefix}.%(ext)s"))
+        .to_string_lossy()
+        .to_string();
+
+    let deno_opt = find_deno_binary();
+    let ffmpeg_opt = find_ffmpeg_binary();
+    let ffmpeg_for_cmd = ffmpeg_opt.clone();
+    let proxy_clone = proxy_arg.clone();
+    let target_clone = vid_or_search.clone();
+
     let out = tokio::task::spawn_blocking(move || {
-        let _ = std::fs::remove_file(&part_clone);
         let mut cmd = Command::new(bin);
         apply_no_window(&mut cmd);
         cmd.env("PYTHONIOENCODING", "utf-8");
         cmd.env("PYTHONUTF8", "1");
+        apply_proxy_env(&mut cmd, &proxy_clone);
+
+        let fmt_selector = match (is_soundcloud, ffmpeg_for_cmd.is_some()) {
+            (true, true) => "http_mp3_128/hls_mp3_128/bestaudio/best",
+            (true, false) => "http_mp3_128/hls_mp3_128/bestaudio[acodec=mp3]/bestaudio[ext=mp3]",
+            (false, true) => "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio[acodec=mp3]/bestaudio/best",
+            (false, false) => {
+                "bestaudio[acodec^=mp4a][protocol^=http]/bestaudio[acodec=mp3]/bestaudio[acodec=vorbis]/bestaudio[ext=m4a]"
+            }
+        };
+
         cmd.args([
             "-f",
-            "bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio",
+            fmt_selector,
             "-o",
-            &part_str,
-            "-v",
+            &out_tmpl,
             "--no-playlist",
             "--no-part",
+            "--no-check-certificates",
+            "--socket-timeout",
+            "15",
+            "--retries",
+            "2",
+            "--fragment-retries",
+            "2",
+            "-v",
         ]);
-        let deno = deno_managed_path();
-        if deno.exists() {
-            cmd.args(["--js-runtimes", &format!("deno:{}", deno.display())]);
-            cmd.args(["--remote-components", "ejs:github"]);
+
+        if let Some(ref ff) = ffmpeg_for_cmd {
+            cmd.arg("--ffmpeg-location").arg(ff);
+            cmd.args(["--fixup", "detect_or_warn"]);
         }
-        if let Some(p) = proxy_arg {
-            cmd.args(["--proxy", &p]);
+        if let Some(ref deno) = deno_opt {
+            cmd.args(["--js-runtimes", &format!("deno:{}", deno.display())]);
+            if use_remote_ejs {
+                cmd.args(["--remote-components", "ejs:github"]);
+            }
+        }
+        if let Some(ref p) = proxy_clone {
+            cmd.args(["--proxy", p]);
         }
         for a in extra_args {
             cmd.arg(a);
         }
-        cmd.arg(vid_or_search);
+        cmd.arg(target_clone);
         cmd.output()
     })
     .await
     .map_err(|e| format!("task err: {e}"))?
     .map_err(|e| format!("exec err: {e}"))?;
 
-    if out.status.success() && is_valid_audio_file(&part_path) {
-        let size = std::fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
-        let _ = std::fs::remove_file(&dest_path);
-        std::fs::rename(&part_path, &dest_path).map_err(|e| format!("rename err: {e}"))?;
-        return Ok(size);
-    }
-    let _ = std::fs::remove_file(&part_path);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let interesting: Vec<&str> = stderr
-        .lines()
-        .filter(|l| {
-            let low = l.to_lowercase();
-            ["warning", "error", "javascript", "js runtime", "deno", "challenge", "po token", "yt-dlp version", "[debug] command-line"]
-                .iter()
-                .any(|k| low.contains(k))
+    // Locate any file produced for `temp_prefix.*`
+    let mut produced_files: Vec<PathBuf> = std::fs::read_dir(&dest_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.starts_with(&temp_prefix))
+                    .unwrap_or(false)
         })
-        .take(30)
         .collect();
-    append_diag_log(&format!("yt-dlp failed: {}", interesting.join(" || ")));
+    produced_files.sort();
+    let produced = produced_files.first().cloned();
+
+    if out.status.success() {
+        if let Some(ref prod_path) = produced {
+            let ext = prod_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("m4a")
+                .to_ascii_lowercase();
+
+            // Path A: Directly decodable by rodio/symphonia (zero CPU re-encoding!)
+            if is_valid_audio_file(prod_path) && is_decodable(prod_path) {
+                let size = std::fs::metadata(prod_path).map(|m| m.len()).unwrap_or(0);
+                let final_path = dest_dir.join(format!("{final_stem}.{ext}"));
+                let _ = std::fs::remove_file(&final_path);
+                std::fs::rename(prod_path, &final_path).map_err(|e| format!("rename err: {e}"))?;
+                for extra in produced_files.iter().skip(1) {
+                    let _ = std::fs::remove_file(extra);
+                }
+                return Ok((final_path, ext_to_mime(&ext).to_string(), size));
+            }
+
+            // Path B: File downloaded (e.g. WebM/Opus 251, Ogg/Opus, or DASH M4A) — transcode to standard MP3 via FFmpeg!
+            if let Some(ref ff) = ffmpeg_opt {
+                let converted_tmp = dest_dir.join(format!("{temp_prefix}_conv.mp3"));
+                let ff_clone = ff.clone();
+                let in_clone = prod_path.clone();
+                let out_clone = converted_tmp.clone();
+                let transcoded = tokio::task::spawn_blocking(move || {
+                    transcode_to_mp3_with_ffmpeg(&ff_clone, &in_clone, &out_clone)
+                })
+                .await
+                .unwrap_or(false);
+
+                if transcoded {
+                    let size = std::fs::metadata(&converted_tmp).map(|m| m.len()).unwrap_or(0);
+                    let final_path = dest_dir.join(format!("{final_stem}.mp3"));
+                    let _ = std::fs::remove_file(&final_path);
+                    for p in &produced_files {
+                        let _ = std::fs::remove_file(p);
+                    }
+                    std::fs::rename(&converted_tmp, &final_path)
+                        .map_err(|e| format!("rename err: {e}"))?;
+                    return Ok((final_path, "audio/mpeg".to_string(), size));
+                }
+                let _ = std::fs::remove_file(&converted_tmp);
+            }
+        }
+    }
+
+    // Gather complete diagnostic details (file size, magic hex bytes, exit code, and stderr tail)
+    let file_diag = match produced.as_ref() {
+        None => "no_output_file".to_string(),
+        Some(p) => {
+            let sz = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+            let mut head = [0u8; 24];
+            let n = File::open(p).and_then(|mut f| f.read(&mut head)).unwrap_or(0);
+            let hex: String = head[..n].iter().map(|b| format!("{b:02x}")).collect();
+            format!(
+                "file={} ({}B, magic={})",
+                p.file_name().and_then(|s| s.to_str()).unwrap_or("?"),
+                sz,
+                hex
+            )
+        }
+    };
+    for p in &produced_files {
+        let _ = std::fs::remove_file(p);
+    }
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let tail_lines: Vec<&str> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .rev()
+        .take(18)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    append_diag_log(&format!(
+        "yt-dlp attempt failed (target={}, code={:?}, {}, ffmpeg={}): {}",
+        vid_or_search,
+        out.status.code(),
+        file_diag,
+        ffmpeg_opt.is_some(),
+        tail_lines.join(" || ")
+    ));
+
+    if stderr.contains("writing DASH m4a") && ffmpeg_opt.is_none() {
+        return Err(
+            "DASH m4a container requires FFmpeg (click 'Install / Repair Audio Tools' in Settings)"
+                .to_string(),
+        );
+    }
     if stderr.contains("Requested format is not available") {
-        return Err("no formats: install the Deno JS runtime so yt-dlp can solve YouTube challenges".to_string());
+        return Err(
+            "no compatible audio format returned by YouTube for this client/cookie".to_string(),
+        );
     }
-    if stderr.contains("not a bot") {
-        return Err("YouTube rejected these cookies or this IP (export fresh cookies)".to_string());
+    if stderr.contains("not a bot") || stderr.contains("Sign in to confirm") {
+        return Err("YouTube bot check triggered for this IP/cookie".to_string());
     }
-    let snippet = stderr.lines().last().unwrap_or("failed").trim();
-    Err(snippet.chars().take(100).collect())
+    if stderr.contains("Video unavailable") {
+        return Err("video unavailable on this client/region".to_string());
+    }
+    let err_line = stderr
+        .lines()
+        .rev()
+        .find(|l| l.contains("ERROR:") || l.contains("Error"))
+        .or_else(|| stderr.lines().rev().find(|l| !l.trim().is_empty()))
+        .unwrap_or("yt-dlp failed")
+        .trim();
+    Err(format!(
+        "{} ({})",
+        err_line.chars().take(110).collect::<String>(),
+        file_diag
+    ))
 }
 
-async fn try_ytdlp_engine(
+async fn try_ytdlp_youtube_only(
+    client: &Client,
+    source_id: &str,
+    track: &SpotifyTrack,
+    proxy: &ProxyConfig,
+    dest_dir: &Path,
+    file_prefix: &str,
+    mode_filter: Option<bool>,
+) -> Result<(ResolvedStream, PathBuf, u64), String> {
+    let Some(bin) = ensure_ytdlp_binary(client).await else {
+        return Err("yt-dlp unavailable".to_string());
+    };
+    spawn_background_tool_fetches(client);
+
+    let proxy_arg = proxy.effective_cli_proxy_arg();
+    let target = if source_id.is_empty() {
+        format!("ytsearch1:{} {}", track.artists.join(" "), track.name)
+    } else {
+        format!("https://www.youtube.com/watch?v={source_id}")
+    };
+
+    let (cookie_file_opt, _) = prepare_and_inspect_youtube_cookies();
+    let browser_cookie = std::fs::read_to_string(app_data_dir().join("youtube_browser.txt"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    // Build non-exclusive ordered attempts:
+    // 1) Cookie-compatible non-SABR clients (`web_creator,tv,mweb`) if cookies exist
+    // 2) Cookie-free mobile/VR clients (`android_vr,ios,tv_simply`) — never blocked by expired cookies or missing PO tokens!
+    // 3) Default yt-dlp with cookies + remote EJS fallback
+    let mut attempts: Vec<(&str, bool, bool, Vec<String>)> = Vec::new();
+
+    if let Some(ref cpath) = cookie_file_opt {
+        let cstr = cpath.to_string_lossy().to_string();
+        attempts.push((
+            "yt-dlp (cookies · web_creator/tv)",
+            true,
+            false,
+            vec![
+                "--cookies".to_string(),
+                cstr.clone(),
+                "--extractor-args".to_string(),
+                "youtube:player_client=web_creator,tv,mweb".to_string(),
+            ],
+        ));
+        attempts.push((
+            "yt-dlp (no-cookie · android_vr/ios)",
+            false,
+            false,
+            vec![
+                "--extractor-args".to_string(),
+                "youtube:player_client=android_vr,ios,tv_simply".to_string(),
+            ],
+        ));
+        attempts.push((
+            "yt-dlp (cookies · default+ejs)",
+            true,
+            true,
+            vec!["--cookies".to_string(), cstr],
+        ));
+    } else if let Some(browser) = browser_cookie {
+        attempts.push((
+            "yt-dlp (browser cookies)",
+            true,
+            false,
+            vec![
+                "--cookies-from-browser".to_string(),
+                browser,
+                "--extractor-args".to_string(),
+                "youtube:player_client=web_creator,tv,mweb".to_string(),
+            ],
+        ));
+        attempts.push((
+            "yt-dlp (no-cookie · android_vr/ios)",
+            false,
+            false,
+            vec![
+                "--extractor-args".to_string(),
+                "youtube:player_client=android_vr,ios,tv_simply".to_string(),
+            ],
+        ));
+    } else {
+        attempts.push((
+            "yt-dlp (android_vr/ios)",
+            false,
+            false,
+            vec![
+                "--extractor-args".to_string(),
+                "youtube:player_client=android_vr,ios,tv_simply".to_string(),
+            ],
+        ));
+        attempts.push((
+            "yt-dlp (tv/mweb+ejs)",
+            false,
+            true,
+            vec![
+                "--extractor-args".to_string(),
+                "youtube:player_client=tv,mweb".to_string(),
+            ],
+        ));
+    }
+
+    let mut errors = Vec::new();
+    for (label, uses_cookies, use_remote_ejs, extra) in attempts {
+        if let Some(want_cookies) = mode_filter {
+            if uses_cookies != want_cookies {
+                continue;
+            }
+        }
+        match run_ytdlp_to_file(
+            bin.clone(),
+            target.clone(),
+            dest_dir.to_path_buf(),
+            format!("{file_prefix}_yt"),
+            false,
+            proxy_arg.clone(),
+            use_remote_ejs,
+            extra,
+        )
+        .await
+        {
+            Ok((final_path, mime_type, size)) => {
+                return Ok((
+                    ResolvedStream {
+                        url: String::new(),
+                        provider: label.to_string(),
+                        source_id: source_id.to_string(),
+                        title: track.name.clone(),
+                        mime_type,
+                        user_agent: None,
+                    },
+                    final_path,
+                    size,
+                ));
+            }
+            Err(e) => errors.push(format!("{label}: {e}")),
+        }
+    }
+
+    if errors.is_empty() {
+        Err("skipped (cookies not configured)".to_string())
+    } else {
+        Err(errors.join(" | "))
+    }
+}
+
+async fn try_ytdlp_soundcloud_fallback(
     client: &Client,
     source_id: &str,
     track: &SpotifyTrack,
@@ -1806,163 +2463,31 @@ async fn try_ytdlp_engine(
     let Some(bin) = ensure_ytdlp_binary(client).await else {
         return Err("yt-dlp unavailable".to_string());
     };
-
-    // Fetch Deno in the background once, so the engine time limit cannot cancel the big download
-    if !deno_managed_path().exists() {
-        static DENO_FETCH_STARTED: AtomicBool = AtomicBool::new(false);
-        if !DENO_FETCH_STARTED.swap(true, Ordering::SeqCst) {
-            let c = client.clone();
-            tokio::spawn(async move {
-                if ensure_deno_binary(&c).await.is_none() {
-                    DENO_FETCH_STARTED.store(false, Ordering::SeqCst);
-                }
-            });
-        }
-    }
-
-    let proxy_arg = if proxy.mode == ProxyMode::Manual {
-        proxy
-            .audio_proxy_url
-            .clone()
-            .filter(|_| proxy.split_proxy)
-            .or_else(|| proxy.manual_proxy_url())
-    } else {
-        None
-    };
-
-    let target = if source_id.is_empty() {
-        format!("ytsearch1:{} {}", track.artists.join(" "), track.name)
-    } else {
-        format!("https://www.youtube.com/watch?v={source_id}")
-    };
-    let dest = dest_dir.join(format!("{file_prefix}_ytdlp.m4a"));
-    let custom_cookies = app_data_dir().join("youtube_cookies.txt");
-    // Optional: a file named youtube_browser.txt containing e.g. "firefox" makes yt-dlp read that browser's cookies
-    let browser_cookie = std::fs::read_to_string(app_data_dir().join("youtube_browser.txt"))
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let mut last_err = String::new();
-
-    // If user provided youtube_cookies.txt, try it FIRST with cookie-compatible clients (tv, mweb, web)
-    if custom_cookies.exists() {
-        let cookie_path = custom_cookies.to_string_lossy().to_string();
-        for extra in [
-            vec!["--cookies".to_string(), cookie_path.clone()],
-            vec![
-                "--cookies".to_string(),
-                cookie_path,
-                "--extractor-args".to_string(),
-                "youtube:player_client=tv,mweb,web_embedded".to_string(),
-            ],
-        ] {
-            match run_ytdlp_to_file(bin.clone(), target.clone(), dest.clone(), proxy_arg.clone(), extra).await {
-                Ok(size) => {
-                    return Ok((
-                        ResolvedStream {
-                            url: String::new(),
-                            provider: "yt-dlp (cookies)".to_string(),
-                            source_id: source_id.to_string(),
-                            title: track.name.clone(),
-                            mime_type: "audio/mp4".to_string(),
-                            user_agent: None,
-                        },
-                        dest,
-                        size,
-                    ));
-                }
-                Err(e) => last_err = format!("cookies: {e}"),
-            }
-        }
-    } else if let Some(browser) = browser_cookie {
-        match run_ytdlp_to_file(
-            bin.clone(),
-            target.clone(),
-            dest.clone(),
-            proxy_arg.clone(),
-            vec![
-                "--cookies-from-browser".to_string(),
-                browser,
-                "--extractor-args".to_string(),
-                "youtube:player_client=tv,mweb,web_embedded".to_string(),
-            ],
-        )
-        .await
-        {
-            Ok(size) => {
-                return Ok((
-                    ResolvedStream {
-                        url: String::new(),
-                        provider: "yt-dlp (browser cookies)".to_string(),
-                        source_id: source_id.to_string(),
-                        title: track.name.clone(),
-                        mime_type: "audio/mp4".to_string(),
-                        user_agent: None,
-                    },
-                    dest,
-                    size,
-                ));
-            }
-            Err(e) => last_err = format!("browser cookies: {e}"),
-        }
-    } else {
-        match run_ytdlp_to_file(
-            bin.clone(),
-            target.clone(),
-            dest.clone(),
-            proxy_arg.clone(),
-            vec![
-                "--extractor-args".to_string(),
-                "youtube:player_client=android_vr,tv,web_embedded".to_string(),
-            ],
-        )
-        .await
-        {
-            Ok(size) => {
-                return Ok((
-                    ResolvedStream {
-                        url: String::new(),
-                        provider: "yt-dlp".to_string(),
-                        source_id: source_id.to_string(),
-                        title: track.name.clone(),
-                        mime_type: "audio/mp4".to_string(),
-                        user_agent: None,
-                    },
-                    dest,
-                    size,
-                ));
-            }
-            Err(e) => last_err = e,
-        }
-    }
-
-    // Fallback: yt-dlp SoundCloud search (immune to YouTube bot checks!)
+    let proxy_arg = proxy.effective_cli_proxy_arg();
     let sc_target = format!("scsearch1:{} {}", track.artists.join(" "), track.name);
-    let sc_dest = dest_dir.join(format!("{file_prefix}_ytdlp_sc.mp3"));
-    if let Ok(size) = run_ytdlp_to_file(
-        bin.clone(),
+    let (final_path, mime_type, size) = run_ytdlp_to_file(
+        bin,
         sc_target,
-        sc_dest.clone(),
-        proxy_arg.clone(),
+        dest_dir.to_path_buf(),
+        format!("{file_prefix}_ytsc"),
+        true,
+        proxy_arg,
+        false,
         vec![],
     )
-    .await
-    {
-        return Ok((
-            ResolvedStream {
-                url: String::new(),
-                provider: "yt-dlp (soundcloud)".to_string(),
-                source_id: source_id.to_string(),
-                title: track.name.clone(),
-                mime_type: "audio/mpeg".to_string(),
-                user_agent: None,
-            },
-            sc_dest,
-            size,
-        ));
-    }
-
-    Err(last_err)
+    .await?;
+    Ok((
+        ResolvedStream {
+            url: String::new(),
+            provider: "yt-dlp (soundcloud)".to_string(),
+            source_id: source_id.to_string(),
+            title: track.name.clone(),
+            mime_type,
+            user_agent: None,
+        },
+        final_path,
+        size,
+    ))
 }
 
 async fn try_piped_engine(
@@ -2007,36 +2532,121 @@ async fn try_piped_engine(
     Err(last_err)
 }
 
-/// Unified 6-engine streaming failover resolver.
-/// Downloads directly to `dest_dir` via `.part` file + magic-byte validation.
+/// Unified multi-engine streaming failover resolver.
+/// Every engine result is verified with `check_playable` (`rodio::Decoder`) before returning,
+/// so an undecodable container on one engine cleanly falls through to the next engine.
+#[allow(clippy::too_many_arguments)]
 pub async fn download_verified_audio_to_dir(
     client: &Client,
     track: &SpotifyTrack,
     yt_source_id: &str,
-    _yt_title: &str,
-    _quality: &AudioQuality,
+    yt_title: &str,
+    quality: &AudioQuality,
     proxy: &ProxyConfig,
     dest_dir: &Path,
     file_prefix: &str,
 ) -> AppResult<(ResolvedStream, PathBuf, u64)> {
     let _ = std::fs::create_dir_all(dest_dir);
+    let mut errors: Vec<String> = Vec::new();
 
-    // yt-dlp is the only engine: the other sources are not reachable from the user's network
-    with_budget(
-        120,
-        try_ytdlp_engine(client, yt_source_id, track, proxy, dest_dir, file_prefix),
+    // 1. Primary: yt-dlp YouTube (tries cookie-compatible non-SABR clients -> cookie-free Android VR/iOS -> default+EJS)
+    match with_budget(
+        85,
+        try_ytdlp_youtube_only(client, yt_source_id, track, proxy, dest_dir, file_prefix, None),
     )
     .await
     .and_then(check_playable)
-    .map_err(|e| {
-        AppError::Spotify(format!(
-            "yt-dlp failed: {e}. See crash.log in the Redpotify data folder for details."
-        ))
-    })
+    {
+        Ok(res) => return Ok(res),
+        Err(e) => errors.push(format!("yt-dlp: {e}")),
+    }
+
+    // 2. Direct YouTube InnerTube (ANDROID_VR / IOS AAC/M4A — fast pure-Rust fallback)
+    if !yt_source_id.is_empty() {
+        match with_budget(
+            15,
+            try_innertube_engine(client, yt_source_id, yt_title, quality, dest_dir, file_prefix),
+        )
+        .await
+        .and_then(check_playable)
+        {
+            Ok(res) => return Ok(res),
+            Err(e) => errors.push(format!("InnerTube: {e}")),
+        }
+    }
+
+    // 3. Direct SoundCloud v2 API (progressive & HLS MP3 with duration/artist match verification — immune to YouTube bot checks)
+    match with_budget(
+        25,
+        try_soundcloud_engine(client, track, dest_dir, file_prefix),
+    )
+    .await
+    .and_then(check_playable)
+    {
+        Ok(res) => return Ok(res),
+        Err(e) => errors.push(format!("SoundCloud: {e}")),
+    }
+
+    // 4. HiFi-API manifest mirrors (direct CDN AAC/FLAC, zero YouTube)
+    match with_budget(
+        18,
+        try_hifi_engine(client, track, quality, dest_dir, file_prefix),
+    )
+    .await
+    .and_then(check_playable)
+    {
+        Ok(res) => return Ok(res),
+        Err(e) => errors.push(format!("HiFi: {e}")),
+    }
+
+    // 5. Official JioSaavn Direct API (320kbps AAC/M4A, zero YouTube)
+    match with_budget(
+        15,
+        try_jiosaavn_engine(client, track, quality, dest_dir, file_prefix),
+    )
+    .await
+    .and_then(check_playable)
+    {
+        Ok(res) => return Ok(res),
+        Err(e) => errors.push(format!("JioSaavn: {e}")),
+    }
+
+    // 6. yt-dlp SoundCloud MP3 fallback (`http_mp3_128`/`hls_mp3_128`)
+    match with_budget(
+        35,
+        try_ytdlp_soundcloud_fallback(client, yt_source_id, track, proxy, dest_dir, file_prefix),
+    )
+    .await
+    .and_then(check_playable)
+    {
+        Ok(res) => return Ok(res),
+        Err(e) => errors.push(format!("yt-dlp-sc: {e}")),
+    }
+
+    // 7. Piped API fallback
+    if !yt_source_id.is_empty() {
+        match with_budget(
+            12,
+            try_piped_engine(client, yt_source_id, yt_title, quality, dest_dir, file_prefix),
+        )
+        .await
+        .and_then(check_playable)
+        {
+            Ok(res) => return Ok(res),
+            Err(e) => errors.push(format!("Piped: {e}")),
+        }
+    }
+
+    let summary = errors.join(" || ");
+    append_diag_log(&format!("All engines failed for '{}': {}", track.name, summary));
+    Err(AppError::Spotify(format!(
+        "Playback failed across all sources ({}). Open Settings -> Audio Sources Diagnostics to inspect & repair.",
+        errors.into_iter().take(3).collect::<Vec<_>>().join(" | ")
+    )))
 }
 
 /// True when the audio decoder can open the file. The decoder can panic on some containers, so the call is isolated.
-fn is_decodable(path: &Path) -> bool {
+pub fn is_decodable(path: &Path) -> bool {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let Ok(file) = File::open(path) else {
             return false;
@@ -2048,6 +2658,9 @@ fn is_decodable(path: &Path) -> bool {
 
 fn append_diag_log(line: &str) {
     let path = app_data_dir().join("crash.log");
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(
             f,
@@ -2100,11 +2713,128 @@ async fn with_budget<T>(
     }
 }
 
+fn describe_binary(opt: Option<PathBuf>) -> (bool, String) {
+    match opt {
+        None => (false, "Missing (not installed yet)".to_string()),
+        Some(p) => {
+            if let Ok(meta) = std::fs::metadata(&p) {
+                (
+                    true,
+                    format!("Ready ({:.1} MB · {})", meta.len() as f64 / 1_048_576.0, p.display()),
+                )
+            } else {
+                (true, format!("Ready on PATH ({})", p.display()))
+            }
+        }
+    }
+}
+
+pub fn get_audio_tools_status(proxy: &ProxyConfig) -> AudioToolsStatus {
+    let (ytdlp_ready, ytdlp_detail) = describe_binary(find_ytdlp_binary());
+    let (deno_ready, deno_detail) = describe_binary(find_deno_binary());
+    let (ffmpeg_ready, ffmpeg_detail) = describe_binary(find_ffmpeg_binary());
+    let (cookie_path, cookies_detail) = prepare_and_inspect_youtube_cookies();
+    let effective_proxy = match proxy.effective_cli_proxy_arg() {
+        Some(ref s) if s.is_empty() => "Direct (No Proxy)".to_string(),
+        Some(s) => s,
+        None => "OS Inherited (No explicit system proxy detected)".to_string(),
+    };
+    AudioToolsStatus {
+        ytdlp_ready,
+        ytdlp_detail,
+        deno_ready,
+        deno_detail,
+        ffmpeg_ready,
+        ffmpeg_detail,
+        cookies_found: cookie_path.is_some(),
+        cookies_detail,
+        effective_proxy,
+    }
+}
+
+/// Synchronously download/repair `yt-dlp`, `deno`, and `ffmpeg` over the user's configured proxy.
+pub async fn install_or_repair_audio_tools(client: &Client, proxy: &ProxyConfig) -> AudioToolsStatus {
+    let _ = ensure_ytdlp_binary(client).await;
+    let _ = ensure_deno_binary(client).await;
+    let _ = ensure_ffmpeg_binary(client).await;
+    get_audio_tools_status(proxy)
+}
+
+/// Build a sanitized, copy-pasteable diagnostic report (never includes cookie values or passwords).
+pub fn build_full_diagnostic_report(
+    proxy: &ProxyConfig,
+    diag_results: &[EngineDiagnostic],
+) -> String {
+    let tools = get_audio_tools_status(proxy);
+    let mut out = String::new();
+    out.push_str(&format!(
+        "=== Redpotify v{} Audio Diagnostic Report ===\n",
+        env!("CARGO_PKG_VERSION")
+    ));
+    out.push_str(&format!(
+        "OS/Arch: {}/{}\n",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    ));
+    out.push_str(&format!(
+        "Proxy Mode: {:?} (protocol={:?}, host={}, port={}, split={})\n",
+        proxy.mode, proxy.protocol, proxy.host, proxy.port, proxy.split_proxy
+    ));
+    out.push_str(&format!("Effective CLI Proxy: {}\n", tools.effective_proxy));
+    out.push_str(&format!("yt-dlp: {}\n", tools.ytdlp_detail));
+    out.push_str(&format!("Deno JS Runtime: {}\n", tools.deno_detail));
+    out.push_str(&format!("FFmpeg Remuxer: {}\n", tools.ffmpeg_detail));
+    out.push_str(&format!("YouTube Cookies: {}\n", tools.cookies_detail));
+
+    let bad_dir = app_data_dir().join("bad_audio");
+    if let Ok(entries) = std::fs::read_dir(&bad_dir) {
+        let names: Vec<String> = entries
+            .flatten()
+            .take(10)
+            .filter_map(|e| {
+                let p = e.path();
+                let sz = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| format!("{n} ({sz}B)"))
+            })
+            .collect();
+        out.push_str(&format!("bad_audio files: {:?}\n", names));
+    }
+
+    if !diag_results.is_empty() {
+        out.push_str("\n--- Engine Test Results ---\n");
+        for r in diag_results {
+            out.push_str(&format!(
+                "[{}] {} ({} ms): {}\n",
+                if r.ok { "PASS" } else { "FAIL" },
+                r.engine,
+                r.latency_ms,
+                r.detail
+            ));
+        }
+    }
+
+    let log_path = app_data_dir().join("crash.log");
+    if let Ok(log_text) = std::fs::read_to_string(&log_path) {
+        let tail: Vec<&str> = log_text.lines().rev().take(30).collect::<Vec<_>>().into_iter().rev().collect();
+        out.push_str("\n--- Last 30 Lines of crash.log ---\n");
+        for line in tail {
+            out.push_str(line);
+            out.push('\n');
+        }
+    } else {
+        out.push_str("\n--- crash.log: (no entries yet) ---\n");
+    }
+
+    out
+}
+
 /// P2: Test every audio engine independently with a known track and return per-engine pass/fail diagnostics.
 pub async fn run_audio_diagnostics(
     client: &Client,
     proxy: &ProxyConfig,
-    _quality: &AudioQuality,
+    quality: &AudioQuality,
 ) -> Vec<EngineDiagnostic> {
     let probe_track = SpotifyTrack {
         id: "diag_probe".to_string(),
@@ -2119,23 +2849,152 @@ pub async fn run_audio_diagnostics(
     let _ = std::fs::create_dir_all(&diag_dir);
 
     let mut results = Vec::new();
-
     let yt_id = "fHI8X4OXluQ";
+    let (cookie_path, _) = prepare_and_inspect_youtube_cookies();
 
-    // 5. yt-dlp
+    // 1. yt-dlp WITH cookies (if present)
+    if cookie_path.is_some() {
+        let t0 = Instant::now();
+        match with_budget(
+            45,
+            try_ytdlp_youtube_only(client, yt_id, &probe_track, proxy, &diag_dir, "d1_ck", Some(true)),
+        )
+        .await
+        .and_then(check_playable)
+        {
+            Ok((s, p, sz)) => {
+                let _ = std::fs::remove_file(p);
+                results.push(EngineDiagnostic {
+                    engine: "yt-dlp (With YouTube Cookies)".to_string(),
+                    ok: true,
+                    latency_ms: t0.elapsed().as_millis() as u64,
+                    detail: format!("OK · {} · {:.1} MB", s.mime_type, sz as f64 / 1_048_576.0),
+                });
+            }
+            Err(e) => results.push(EngineDiagnostic {
+                engine: "yt-dlp (With YouTube Cookies)".to_string(),
+                ok: false,
+                latency_ms: t0.elapsed().as_millis() as u64,
+                detail: e,
+            }),
+        }
+    }
+
+    // 2. yt-dlp WITHOUT cookies (Android VR / iOS)
     let t0 = Instant::now();
-    match try_ytdlp_engine(client, yt_id, &probe_track, proxy, &diag_dir, "d5").await {
+    match with_budget(
+        45,
+        try_ytdlp_youtube_only(client, yt_id, &probe_track, proxy, &diag_dir, "d2_nc", Some(false)),
+    )
+    .await
+    .and_then(check_playable)
+    {
         Ok((s, p, sz)) => {
             let _ = std::fs::remove_file(p);
             results.push(EngineDiagnostic {
-                engine: "yt-dlp (Auto-managed)".to_string(),
+                engine: "yt-dlp (Cookie-Free Android VR / iOS)".to_string(),
                 ok: true,
                 latency_ms: t0.elapsed().as_millis() as u64,
                 detail: format!("OK · {} · {:.1} MB", s.mime_type, sz as f64 / 1_048_576.0),
             });
         }
         Err(e) => results.push(EngineDiagnostic {
-            engine: "yt-dlp (Auto-managed)".to_string(),
+            engine: "yt-dlp (Cookie-Free Android VR / iOS)".to_string(),
+            ok: false,
+            latency_ms: t0.elapsed().as_millis() as u64,
+            detail: e,
+        }),
+    }
+
+    // 3. Direct YouTube InnerTube
+    let t0 = Instant::now();
+    match with_budget(
+        15,
+        try_innertube_engine(client, yt_id, "Blinding Lights", quality, &diag_dir, "d3_it"),
+    )
+    .await
+    .and_then(check_playable)
+    {
+        Ok((s, p, sz)) => {
+            let _ = std::fs::remove_file(p);
+            results.push(EngineDiagnostic {
+                engine: "YouTube InnerTube (Direct Rust)".to_string(),
+                ok: true,
+                latency_ms: t0.elapsed().as_millis() as u64,
+                detail: format!("OK · {} · {:.1} MB", s.mime_type, sz as f64 / 1_048_576.0),
+            });
+        }
+        Err(e) => results.push(EngineDiagnostic {
+            engine: "YouTube InnerTube (Direct Rust)".to_string(),
+            ok: false,
+            latency_ms: t0.elapsed().as_millis() as u64,
+            detail: e,
+        }),
+    }
+
+    // 4. SoundCloud v2 Direct
+    let t0 = Instant::now();
+    match with_budget(25, try_soundcloud_engine(client, &probe_track, &diag_dir, "d4_sc"))
+        .await
+        .and_then(check_playable)
+    {
+        Ok((s, p, sz)) => {
+            let _ = std::fs::remove_file(p);
+            results.push(EngineDiagnostic {
+                engine: "SoundCloud v2 (Direct MP3/HLS)".to_string(),
+                ok: true,
+                latency_ms: t0.elapsed().as_millis() as u64,
+                detail: format!("OK · {} · {:.1} MB", s.mime_type, sz as f64 / 1_048_576.0),
+            });
+        }
+        Err(e) => results.push(EngineDiagnostic {
+            engine: "SoundCloud v2 (Direct MP3/HLS)".to_string(),
+            ok: false,
+            latency_ms: t0.elapsed().as_millis() as u64,
+            detail: e,
+        }),
+    }
+
+    // 5. HiFi-API
+    let t0 = Instant::now();
+    match with_budget(18, try_hifi_engine(client, &probe_track, quality, &diag_dir, "d5_hf"))
+        .await
+        .and_then(check_playable)
+    {
+        Ok((s, p, sz)) => {
+            let _ = std::fs::remove_file(p);
+            results.push(EngineDiagnostic {
+                engine: "HiFi-API (Tidal/Monochrome Mirrors)".to_string(),
+                ok: true,
+                latency_ms: t0.elapsed().as_millis() as u64,
+                detail: format!("OK · {} · {:.1} MB", s.mime_type, sz as f64 / 1_048_576.0),
+            });
+        }
+        Err(e) => results.push(EngineDiagnostic {
+            engine: "HiFi-API (Tidal/Monochrome Mirrors)".to_string(),
+            ok: false,
+            latency_ms: t0.elapsed().as_millis() as u64,
+            detail: e,
+        }),
+    }
+
+    // 6. JioSaavn Direct
+    let t0 = Instant::now();
+    match with_budget(15, try_jiosaavn_engine(client, &probe_track, quality, &diag_dir, "d6_js"))
+        .await
+        .and_then(check_playable)
+    {
+        Ok((s, p, sz)) => {
+            let _ = std::fs::remove_file(p);
+            results.push(EngineDiagnostic {
+                engine: "JioSaavn (320kbps AAC/M4A)".to_string(),
+                ok: true,
+                latency_ms: t0.elapsed().as_millis() as u64,
+                detail: format!("OK · {} · {:.1} MB", s.mime_type, sz as f64 / 1_048_576.0),
+            });
+        }
+        Err(e) => results.push(EngineDiagnostic {
+            engine: "JioSaavn (320kbps AAC/M4A)".to_string(),
             ok: false,
             latency_ms: t0.elapsed().as_millis() as u64,
             detail: e,

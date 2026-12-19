@@ -2,8 +2,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-/// Enforce a maximum directory size in megabytes by deleting the oldest files first (LRU).
-pub fn enforce_dir_size_limit(dir: &Path, max_mb: u32) -> std::io::Result<u64> {
+/// Enforce a maximum directory size in megabytes by deleting the oldest files first (LRU),
+/// never deleting `protected_file` if provided.
+pub fn enforce_dir_size_limit(
+    dir: &Path,
+    max_mb: u32,
+    protected_file: Option<&Path>,
+) -> std::io::Result<u64> {
     if !dir.exists() {
         return Ok(0);
     }
@@ -35,6 +40,9 @@ pub fn enforce_dir_size_limit(dir: &Path, max_mb: u32) -> std::io::Result<u64> {
         if total_bytes <= max_bytes {
             break;
         }
+        if protected_file.map(|p| p == path.as_path()).unwrap_or(false) {
+            continue;
+        }
         if fs::remove_file(&path).is_ok() {
             total_bytes = total_bytes.saturating_sub(len);
             freed += len;
@@ -50,8 +58,9 @@ mod tests {
 
     #[test]
     fn returns_zero_for_missing_dir() {
-        let freed = enforce_dir_size_limit(Path::new("nonexistent_redpotify_cache_dir_xyz"), 64)
-            .expect("no error");
+        let freed =
+            enforce_dir_size_limit(Path::new("nonexistent_redpotify_cache_dir_xyz"), 64, None)
+                .expect("no error");
         assert_eq!(freed, 0);
     }
 }

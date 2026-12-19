@@ -179,3 +179,15 @@ export interface EngineDiagnostic {
   latency_ms: number;
   detail: string;
 }
+
+export interface AudioToolsStatus {
+  ytdlp_ready: boolean;
+  ytdlp_detail: string;
+  deno_ready: boolean;
+  deno_detail: string;
+  ffmpeg_ready: boolean;
+  ffmpeg_detail: string;
+  cookies_found: boolean;
+  cookies_detail: string;
+  effective_proxy: string;
+}

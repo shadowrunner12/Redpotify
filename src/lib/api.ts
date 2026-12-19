@@ -18,6 +18,7 @@ import type {
   OfflineDownload,
   UpdateInfo,
   EngineDiagnostic,
+  AudioToolsStatus,
 } from './types';
 
 function isTauriRuntime(): boolean {
@@ -338,4 +339,31 @@ export async function diagnoseAudioEngines(): Promise<EngineDiagnostic[]> {
 export async function spotifyGetCachedHome(): Promise<HomeSection[]> {
   if (!isTauriRuntime()) return [];
   return invoke<HomeSection[]>('spotify_get_cached_home');
+}
+
+export async function getAudioToolsInfo(): Promise<AudioToolsStatus> {
+  if (!isTauriRuntime()) {
+    return {
+      ytdlp_ready: false,
+      ytdlp_detail: 'Browser preview',
+      deno_ready: false,
+      deno_detail: 'Browser preview',
+      ffmpeg_ready: false,
+      ffmpeg_detail: 'Browser preview',
+      cookies_found: false,
+      cookies_detail: 'Browser preview',
+      effective_proxy: 'Browser preview',
+    };
+  }
+  return invoke<AudioToolsStatus>('get_audio_tools_info');
+}
+
+export async function repairAudioTools(): Promise<AudioToolsStatus> {
+  if (!isTauriRuntime()) return getAudioToolsInfo();
+  return invoke<AudioToolsStatus>('repair_audio_tools');
+}
+
+export async function exportDiagnosticReport(diagResults?: EngineDiagnostic[]): Promise<string> {
+  if (!isTauriRuntime()) return 'Redpotify browser preview';
+  return invoke<string>('export_diagnostic_report', { diagResults: diagResults ?? [] });
 }

@@ -5,35 +5,106 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      bump_type:
+        description: 'Version Manager: how to update the version before building'
+        required: true
+        default: 'patch'
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+          - custom
+          - current
+      custom_version:
+        description: 'Custom version (e.g. 1.2.5) — only used when bump_type is "custom"'
+        required: false
+        default: ''
+        type: string
+      release_notes:
+        description: 'Optional release notes shown on the GitHub Release & Auto-Updater'
+        required: false
+        default: 'Automated Windows 11 release build for Redpotify.'
+        type: string
 
 permissions:
   contents: write
 
+concurrency:
+  group: redpotify-windows-release
+  cancel-in-progress: false
+
 jobs:
   publish-tauri:
-    name: Build & Release (Windows x64)
+    name: Version Bump, Build & Release (Windows x64)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - name: Checkout repository with full tags
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
         with:
           node-version: 20
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+
+      - name: Run Version Manager & Commit Bump
+        id: version_mgr
+        shell: bash
+        env:
+          INPUT_BUMP_TYPE: ${{ inputs.bump_type }}
+          INPUT_CUSTOM_VERSION: ${{ inputs.custom_version }}
+          EVENT_NAME: ${{ github.event_name }}
+          TARGET_BRANCH: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            NEW_VER=$(node scripts/version-manager.mjs "$INPUT_BUMP_TYPE" "$INPUT_CUSTOM_VERSION")
+            echo "version=$NEW_VER" >> "$GITHUB_OUTPUT"
+            echo "Managed Release Version: v$NEW_VER"
+
+            if [[ -n "$(git status --porcelain)" ]]; then
+              git add package.json src-tauri/tauri.conf.json src-tauri/Cargo.toml README.md
+              git commit -m "chore(release): bump version to v${NEW_VER} [skip ci]"
+              git push origin "HEAD:${TARGET_BRANCH}"
+            fi
+          else
+            TAG_VER="${GITHUB_REF_NAME#v}"
+            NEW_VER=$(node scripts/version-manager.mjs "custom" "$TAG_VER")
+            echo "version=$NEW_VER" >> "$GITHUB_OUTPUT"
+            echo "Tag Release Version: v$NEW_VER"
+          fi
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri -> target
-      - name: Install frontend dependencies
-        run: npm install
+
+      - name: Install frontend dependencies & check types
+        run: |
+          npm install
+          npm run check
+
       - name: Run Rust unit tests before release
         working-directory: src-tauri
         run: cargo test
-      - name: Build Tauri app & publish GitHub Release
+
+      - name: Build Windows 11 Installer & Publish GitHub Release
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tagName: 'v__VERSION__'
           releaseName: 'Redpotify v__VERSION__'
-          releaseBody: 'Automated Windows 11 release build for Redpotify.'
+          releaseBody: ${{ inputs.release_notes || 'Automated Windows 11 release build for Redpotify.' }}
           releaseDraft: false
           prerelease: false

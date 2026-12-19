@@ -2,8 +2,10 @@ use crate::audio::eq::EqSettings;
 use crate::audio::player::PlaybackState;
 use crate::audio::queue::{QueueSnapshot, RepeatMode};
 use crate::audio::source::{
-    clear_stream_cache_dir, download_verified_audio_to_dir, is_valid_audio_file, mime_to_ext,
-    run_audio_diagnostics, search_candidates, AudioCandidate, EngineDiagnostic,
+    build_full_diagnostic_report, clear_stream_cache_dir, download_verified_audio_to_dir,
+    get_audio_tools_status, install_or_repair_audio_tools, is_decodable, is_valid_audio_file,
+    mime_to_ext, run_audio_diagnostics, search_candidates, AudioCandidate, AudioToolsStatus,
+    EngineDiagnostic,
 };
 use crate::config::{app_data_dir, AppSettings};
 use crate::db::{CacheStats, SavedTrackMatch};
@@ -16,13 +18,14 @@ use crate::spotify::client::{
     fetch_home_feed, fetch_liked_songs, fetch_playlist_tracks, fetch_profile, fetch_user_playlists,
     search_catalog, toggle_like_track,
 };
-use crate::updater::{check_github_release, download_installer, UpdateInfo};
 use crate::spotify::models::{
     HomeCard, HomeSection, SearchResults, SpotifyAuthStatus, SpotifyPlaylist, SpotifySession,
     SpotifyTrack,
 };
+use crate::updater::{check_github_release, download_installer, UpdateInfo};
 use crate::AppState;
 use serde::Serialize;
+use std::sync::atomic::Ordering;
 use tauri::{AppHandle, Manager, State, Url, WebviewUrl, WebviewWindowBuilder};
 
 #[derive(Debug, Clone, Serialize)]
@@ -57,15 +60,31 @@ async fn ensure_valid_session(
     Ok((client, session, settings))
 }
 
-async fn stream_track_into_player(state: &AppState, track: &SpotifyTrack) -> AppResult<PlaybackState> {
+async fn stream_track_into_player(
+    state: &AppState,
+    raw_track: &SpotifyTrack,
+) -> AppResult<PlaybackState> {
+    let my_gen = state.play_generation.fetch_add(1, Ordering::SeqCst) + 1;
     state.player.set_loading(true);
+
+    // Enrich partial Home card tracks (duration_ms == 0) from SQLite track/recently_played cache
+    let track = if raw_track.duration_ms == 0 {
+        state
+            .db
+            .get_cached_track(&raw_track.id)
+            .unwrap_or_else(|| raw_track.clone())
+    } else {
+        raw_track.clone()
+    };
 
     // Offline-first playback: play directly from disk with zero network traffic if downloaded
     if let Ok(Some(dl)) = state.db.get_offline_download(&track.id) {
         let local_path = std::path::PathBuf::from(&dl.file_path);
-        if local_path.exists() {
-            let label = format!("Offline · {}", dl.quality);
-            state.player.load_file(local_path, track.duration_ms, label)?;
+        if local_path.exists() && is_decodable(&local_path) {
+            if state.play_generation.load(Ordering::SeqCst) == my_gen {
+                let label = format!("Offline · {}", dl.quality);
+                state.player.load_file(local_path, track.duration_ms, label)?;
+            }
             return Ok(state.player.state());
         }
     }
@@ -76,7 +95,7 @@ async fn stream_track_into_player(state: &AppState, track: &SpotifyTrack) -> App
     let cache_dir = app_data_dir().join("stream_cache");
     std::fs::create_dir_all(&cache_dir)?;
 
-    // Check if we already have a verified valid audio file cached for this track
+    // Check if we already have a verified AND decodable audio file cached for this track
     if let Ok(entries) = std::fs::read_dir(&cache_dir) {
         let prefix = format!("{}_", track.id);
         for entry in entries.flatten() {
@@ -84,13 +103,17 @@ async fn stream_track_into_player(state: &AppState, track: &SpotifyTrack) -> App
             let matches_prefix = p
                 .file_name()
                 .and_then(|n| n.to_str())
-                .map(|n| n.starts_with(&prefix) && !n.ends_with(".part"))
+                .map(|n| n.starts_with(&prefix) && !n.ends_with(".part") && !n.contains("_ytdlp_t"))
                 .unwrap_or(false);
             if matches_prefix {
-                if is_valid_audio_file(&p) {
-                    let label = format!("Cached · {}", track.name);
-                    if state.player.load_file(p.clone(), track.duration_ms, label).is_ok() {
-                        let _ = state.db.record_recently_played(track);
+                if is_valid_audio_file(&p) && is_decodable(&p) {
+                    if state.play_generation.load(Ordering::SeqCst) == my_gen {
+                        let label = format!("Cached · {}", track.name);
+                        if state.player.load_file(p.clone(), track.duration_ms, label).is_ok() {
+                            let _ = state.db.record_recently_played(&track);
+                            return Ok(state.player.state());
+                        }
+                    } else {
                         return Ok(state.player.state());
                     }
                 }
@@ -100,19 +123,16 @@ async fn stream_track_into_player(state: &AppState, track: &SpotifyTrack) -> App
         }
     }
 
-    // Check saved manual/auto match first; if YouTube search fails, still proceed to non-YouTube engines
-    let (source_id, source_title) = if let Some(saved) = state.db.get_track_match(&track.id)? {
-        (saved.source_id, saved.title)
-    } else if let Ok(candidates) = search_candidates(&client, track).await {
-        if let Some(best) = candidates.first() {
-            let _ = state.db.save_track_match(&SavedTrackMatch {
-                spotify_id: track.id.clone(),
-                provider: best.provider.clone(),
-                source_id: best.source_id.clone(),
-                title: best.title.clone(),
-                is_manual_override: false,
-            });
-            (best.source_id.clone(), best.title.clone())
+    let saved_match = state.db.get_track_match(&track.id)?;
+    let mut fresh_candidate: Option<AudioCandidate> = None;
+
+    let (mut source_id, mut source_title) = if let Some(ref saved) = saved_match {
+        (saved.source_id.clone(), saved.title.clone())
+    } else if let Ok(candidates) = search_candidates(&client, &track, &settings.proxy).await {
+        if let Some(best) = candidates.first().cloned() {
+            let pair = (best.source_id.clone(), best.title.clone());
+            fresh_candidate = Some(best);
+            pair
         } else {
             (String::new(), track.name.clone())
         }
@@ -120,9 +140,9 @@ async fn stream_track_into_player(state: &AppState, track: &SpotifyTrack) -> App
         (String::new(), track.name.clone())
     };
 
-    let (resolved, file_path, _size) = download_verified_audio_to_dir(
+    let mut dl_res = download_verified_audio_to_dir(
         &client,
-        track,
+        &track,
         &source_id,
         &source_title,
         &settings.audio_quality,
@@ -130,12 +150,67 @@ async fn stream_track_into_player(state: &AppState, track: &SpotifyTrack) -> App
         &cache_dir,
         &track.id,
     )
-    .await
-    .inspect_err(|_| {
-        state.player.set_loading(false);
-    })?;
+    .await;
 
-    let _ = crate::cache::enforce_dir_size_limit(&cache_dir, settings.cache_limit_mb);
+    // If a previously auto-saved source_id failed (e.g. geo-blocked or removed), evict it and retry once with a fresh search
+    if dl_res.is_err() {
+        if let Some(ref saved) = saved_match {
+            if !saved.is_manual_override {
+                let _ = state.db.delete_auto_track_match(&track.id);
+                if let Ok(candidates) = search_candidates(&client, &track, &settings.proxy).await {
+                    if let Some(alt) = candidates.into_iter().find(|c| c.source_id != saved.source_id)
+                    {
+                        source_id = alt.source_id.clone();
+                        source_title = alt.title.clone();
+                        fresh_candidate = Some(alt);
+                        dl_res = download_verified_audio_to_dir(
+                            &client,
+                            &track,
+                            &source_id,
+                            &source_title,
+                            &settings.audio_quality,
+                            &settings.proxy,
+                            &cache_dir,
+                            &track.id,
+                        )
+                        .await;
+                    }
+                }
+            }
+        }
+    }
+
+    let (resolved, file_path, _size) = match dl_res {
+        Ok(ok) => ok,
+        Err(err) => {
+            if state.play_generation.load(Ordering::SeqCst) == my_gen {
+                state.player.set_loading(false);
+            }
+            return Err(err);
+        }
+    };
+
+    // Only persist automatic track_source_matches AFTER download + decoder verification succeeded
+    if let Some(best) = fresh_candidate {
+        let _ = state.db.save_track_match(&SavedTrackMatch {
+            spotify_id: track.id.clone(),
+            provider: best.provider,
+            source_id: best.source_id,
+            title: best.title,
+            is_manual_override: false,
+        });
+    }
+
+    let _ = crate::cache::enforce_dir_size_limit(
+        &cache_dir,
+        settings.cache_limit_mb,
+        Some(file_path.as_path()),
+    );
+
+    // If user already clicked another track while this one was downloading, leave it cached and don't hijack playback
+    if state.play_generation.load(Ordering::SeqCst) != my_gen {
+        return Ok(state.player.state());
+    }
 
     let label = format!("{} · {}", resolved.provider, resolved.title);
     if let Err(err) = state.player.load_file(file_path.clone(), track.duration_ms, label) {
@@ -143,7 +218,7 @@ async fn stream_track_into_player(state: &AppState, track: &SpotifyTrack) -> App
         state.player.set_loading(false);
         return Err(err);
     }
-    let _ = state.db.record_recently_played(track);
+    let _ = state.db.record_recently_played(&track);
     Ok(state.player.state())
 }
 
@@ -596,7 +671,7 @@ pub async fn audio_search_alternatives(
 ) -> AppResult<Vec<AudioCandidate>> {
     let settings = state.db.load_settings()?;
     let client = build_http_client(&settings.proxy, ProxyTarget::AudioSource)?;
-    search_candidates(&client, &track).await
+    search_candidates(&client, &track, &settings.proxy).await
 }
 
 #[tauri::command]
@@ -646,18 +721,14 @@ pub async fn download_track(
     let settings = state.db.load_settings()?;
     let client = build_http_client(&settings.proxy, ProxyTarget::AudioSource)?;
 
+    let mut fresh_candidate: Option<AudioCandidate> = None;
     let (source_id, source_title) = if let Some(saved) = state.db.get_track_match(&track.id)? {
         (saved.source_id, saved.title)
-    } else if let Ok(candidates) = search_candidates(&client, &track).await {
-        if let Some(best) = candidates.first() {
-            let _ = state.db.save_track_match(&SavedTrackMatch {
-                spotify_id: track.id.clone(),
-                provider: best.provider.clone(),
-                source_id: best.source_id.clone(),
-                title: best.title.clone(),
-                is_manual_override: false,
-            });
-            (best.source_id.clone(), best.title.clone())
+    } else if let Ok(candidates) = search_candidates(&client, &track, &settings.proxy).await {
+        if let Some(best) = candidates.first().cloned() {
+            let pair = (best.source_id.clone(), best.title.clone());
+            fresh_candidate = Some(best);
+            pair
         } else {
             (String::new(), track.name.clone())
         }
@@ -683,6 +754,16 @@ pub async fn download_track(
         &track.id,
     )
     .await?;
+
+    if let Some(best) = fresh_candidate {
+        let _ = state.db.save_track_match(&SavedTrackMatch {
+            spotify_id: track.id.clone(),
+            provider: best.provider,
+            source_id: best.source_id,
+            title: best.title,
+            is_manual_override: false,
+        });
+    }
 
     let ext = mime_to_ext(&resolved.mime_type);
     let target_path = build_download_path(&download_dir, &track, ext);
@@ -790,7 +871,7 @@ pub async fn install_update(
     Ok(())
 }
 
-// ---------- v1.1.8: Stream Cache & Audio Diagnostics ----------
+// ---------- Stream Cache, Audio Tools Repair & Diagnostics ----------
 
 #[tauri::command]
 pub fn clear_stream_cache() -> AppResult<u64> {
@@ -802,4 +883,29 @@ pub async fn diagnose_audio_engines(state: State<'_, AppState>) -> AppResult<Vec
     let settings = state.db.load_settings()?;
     let client = build_http_client(&settings.proxy, ProxyTarget::AudioSource)?;
     Ok(run_audio_diagnostics(&client, &settings.proxy, &settings.audio_quality).await)
+}
+
+#[tauri::command]
+pub fn get_audio_tools_info(state: State<'_, AppState>) -> AppResult<AudioToolsStatus> {
+    let settings = state.db.load_settings()?;
+    Ok(get_audio_tools_status(&settings.proxy))
+}
+
+#[tauri::command]
+pub async fn repair_audio_tools(state: State<'_, AppState>) -> AppResult<AudioToolsStatus> {
+    let settings = state.db.load_settings()?;
+    let client = build_http_client(&settings.proxy, ProxyTarget::AudioSource)?;
+    Ok(install_or_repair_audio_tools(&client, &settings.proxy).await)
+}
+
+#[tauri::command]
+pub fn export_diagnostic_report(
+    state: State<'_, AppState>,
+    diag_results: Option<Vec<EngineDiagnostic>>,
+) -> AppResult<String> {
+    let settings = state.db.load_settings()?;
+    Ok(build_full_diagnostic_report(
+        &settings.proxy,
+        &diag_results.unwrap_or_default(),
+    ))
 }

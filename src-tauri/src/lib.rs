@@ -14,6 +14,7 @@ use crate::audio::player::AudioPlayer;
 use crate::audio::queue::PlaybackQueue;
 use crate::config::app_data_dir;
 use crate::db::{Database, WindowState};
+use std::sync::atomic::AtomicU64;
 use std::sync::Mutex;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -23,6 +24,7 @@ pub struct AppState {
     pub db: Database,
     pub player: AudioPlayer,
     pub queue: Mutex<PlaybackQueue>,
+    pub play_generation: AtomicU64,
 }
 
 fn persist_window_state(app: &tauri::AppHandle, window: &tauri::Window) {
@@ -94,6 +96,7 @@ pub fn run() {
             db,
             player: AudioPlayer::new(),
             queue: Mutex::new(PlaybackQueue::default()),
+            play_generation: AtomicU64::new(0),
         })
         .setup(|app| {
             // Restore saved window size, position, and maximized state from SQLite
@@ -238,6 +241,9 @@ pub fn run() {
             commands::install_update,
             commands::clear_stream_cache,
             commands::diagnose_audio_engines,
+            commands::get_audio_tools_info,
+            commands::repair_audio_tools,
+            commands::export_diagnostic_report,
             commands::spotify_get_cached_home,
         ])
         .run(tauri::generate_context!())
