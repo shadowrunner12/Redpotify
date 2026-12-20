@@ -1,3 +1,5 @@
+use crate::audio::player::{SharedPcmBuffer, STREAM_CHANNELS, STREAM_SAMPLE_RATE};
+use crate::cache::enforce_dir_size_limit;
 use crate::config::{app_data_dir, AudioQuality, ProxyConfig};
 use crate::error::{AppError, AppResult};
 use crate::spotify::models::SpotifyTrack;
@@ -5,13 +7,13 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::thread;
 use std::time::{Duration, Instant};
-use tokio::sync::RwLock;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AudioCandidate {
@@ -54,58 +56,7 @@ pub struct AudioToolsStatus {
     pub effective_proxy: String,
 }
 
-const PIPED_INSTANCES: &[&str] = &[
-    "https://pipedapi.kavin.rocks",
-    "https://pipedapi.adminforge.de",
-    "https://api.piped.private.coffee",
-    "https://pipedapi.leptons.xyz",
-];
-
-const DEFAULT_HIFI_HOSTS: &[&str] = &[
-    "https://api.monochrome.tf",
-    "https://singapore-1.monochrome.tf",
-    "https://frankfurt-1.monochrome.tf",
-    "https://ohio-1.monochrome.tf",
-    "https://hifi-one.spotisaver.net",
-    "https://hifi-two.spotisaver.net",
-    "https://triton.squid.wtf",
-    "https://monochrome-api.samidy.com",
-];
-
-#[derive(Clone)]
-struct CachedVisitorData {
-    fetched_at_secs: u64,
-    visitor_id: String,
-}
-
-#[derive(Clone)]
-struct CachedHifiHosts {
-    fetched_at_secs: u64,
-    hosts: Vec<String>,
-}
-
-#[derive(Clone)]
-struct CachedSoundCloudClientId {
-    fetched_at_secs: u64,
-    client_id: String,
-}
-
-static VISITOR_CACHE: OnceLock<RwLock<Option<CachedVisitorData>>> = OnceLock::new();
-static HIFI_CACHE: OnceLock<RwLock<Option<CachedHifiHosts>>> = OnceLock::new();
-static SC_CLIENT_CACHE: OnceLock<RwLock<Option<CachedSoundCloudClientId>>> = OnceLock::new();
 static YTDLP_SEQ: AtomicU64 = AtomicU64::new(1);
-
-fn visitor_cache() -> &'static RwLock<Option<CachedVisitorData>> {
-    VISITOR_CACHE.get_or_init(|| RwLock::new(None))
-}
-
-fn hifi_cache() -> &'static RwLock<Option<CachedHifiHosts>> {
-    HIFI_CACHE.get_or_init(|| RwLock::new(None))
-}
-
-fn sc_client_cache() -> &'static RwLock<Option<CachedSoundCloudClientId>> {
-    SC_CLIENT_CACHE.get_or_init(|| RwLock::new(None))
-}
 
 #[cfg(windows)]
 fn apply_no_window(cmd: &mut Command) {
@@ -117,37 +68,11 @@ fn apply_no_window(cmd: &mut Command) {
 #[cfg(not(windows))]
 fn apply_no_window(_cmd: &mut Command) {}
 
-/// Pure-Rust base64 decoder (standard + URL-safe alphabets, with or without '=' padding).
-pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(input.len() * 3 / 4);
-    let mut buf: u32 = 0;
-    let mut bits: u8 = 0;
-    for &b in input.as_bytes() {
-        let val = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' | b'-' => 62,
-            b'/' | b'_' => 63,
-            b'=' | b'\n' | b'\r' | b' ' | b'\t' => continue,
-            _ => return None,
-        };
-        buf = (buf << 6) | u32::from(val);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(((buf >> bits) & 0xFF) as u8);
-        }
-    }
-    Some(out)
-}
-
-/// P0-4: Check magic bytes of the beginning of an audio file so HTML/JSON block pages are never cached.
+/// Check magic bytes of an audio file so HTML/JSON block pages are never cached.
 pub fn is_valid_audio_magic(header: &[u8]) -> bool {
     if header.len() < 12 {
         return false;
     }
-    // Reject obvious HTML/JSON/XML text payloads immediately
     let trimmed = header
         .iter()
         .copied()
@@ -158,32 +83,14 @@ pub fn is_valid_audio_magic(header: &[u8]) -> bool {
     if trimmed == b'{' || trimmed == b'<' || trimmed == b'[' {
         return false;
     }
-    // FLAC: "fLaC"
-    if header.starts_with(b"fLaC") {
-        return true;
-    }
-    // MP3 with ID3 tag: "ID3"
-    if header.starts_with(b"ID3") {
-        return true;
-    }
-    // Raw MPEG audio frame sync: 11 set bits (0xFF 0xE0..0xFF)
-    if header[0] == 0xFF && (header[1] & 0xE0) == 0xE0 {
-        return true;
-    }
-    // Ogg container: "OggS"
-    if header.starts_with(b"OggS") {
-        return true;
-    }
-    // MP4 / M4A container: "ftyp" at offset 4
-    if &header[4..8] == b"ftyp" {
-        return true;
-    }
-    // WebM / Matroska EBML header
-    if header[0..4] == [0x1A, 0x45, 0xDF, 0xA3] {
-        return true;
-    }
-    // WAV / RIFF
-    if header.starts_with(b"RIFF") {
+    if header.starts_with(b"fLaC")
+        || header.starts_with(b"ID3")
+        || (header[0] == 0xFF && (header[1] & 0xE0) == 0xE0)
+        || header.starts_with(b"OggS")
+        || &header[4..8] == b"ftyp"
+        || header[0..4] == [0x1A, 0x45, 0xDF, 0xA3]
+        || header.starts_with(b"RIFF")
+    {
         return true;
     }
     false
@@ -207,7 +114,35 @@ pub fn is_valid_audio_file(path: &Path) -> bool {
     is_valid_audio_magic(&header[..n])
 }
 
-/// P0-4: Remove leftover .part/_tmp files and any corrupt or undecodable files in stream_cache on startup.
+/// True when `rodio::Decoder` (Symphonia) can decode the file without panicking.
+/// Rejects WebM/Opus and un-remuxed `ftypdash` containers upfront so Symphonia never panics on init seek.
+pub fn is_decodable(path: &Path) -> bool {
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 32];
+    let Ok(n) = f.read(&mut header) else {
+        return false;
+    };
+    if n < 12 || !is_valid_audio_magic(&header[..n]) {
+        return false;
+    }
+    // Reject WebM (Opus) and raw DASH fragmented MP4 (`ftypdash`) before Symphonia touches them
+    if header[0..4] == [0x1A, 0x45, 0xDF, 0xA3] || &header[4..12] == b"ftypdash" {
+        return false;
+    }
+    drop(f);
+
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Ok(file) = File::open(path) else {
+            return false;
+        };
+        rodio::Decoder::new(BufReader::new(file)).is_ok()
+    }))
+    .unwrap_or(false)
+}
+
+/// Remove leftover `.part`/`_tmp` files and any corrupt or undecodable files in `stream_cache` on startup.
 pub fn cleanup_corrupt_stream_cache() {
     let cache_dir = app_data_dir().join("stream_cache");
     let Ok(entries) = std::fs::read_dir(&cache_dir) else {
@@ -224,14 +159,15 @@ pub fn cleanup_corrupt_stream_cache() {
             .and_then(|e| e.to_str())
             .map(|e| e.eq_ignore_ascii_case("part"))
             .unwrap_or(false)
-            || fname.contains("_ytdlp_t");
+            || fname.contains("_ytdlp_t")
+            || fname.contains("_stream_t");
         if is_temp || !is_valid_audio_file(&path) || !is_decodable(&path) {
             let _ = std::fs::remove_file(&path);
         }
     }
 }
 
-/// Clear all cached audio files in stream_cache (returns number of removed files).
+/// Clear all cached audio files in `stream_cache` (returns number of removed files).
 pub fn clear_stream_cache_dir() -> AppResult<u64> {
     let cache_dir = app_data_dir().join("stream_cache");
     if !cache_dir.exists() {
@@ -255,8 +191,6 @@ pub fn mime_to_ext(mime: &str) -> &'static str {
         "mp3"
     } else if lower.contains("ogg") {
         "ogg"
-    } else if lower.contains("webm") {
-        "webm"
     } else if lower.contains("wav") {
         "wav"
     } else {
@@ -264,18 +198,7 @@ pub fn mime_to_ext(mime: &str) -> &'static str {
     }
 }
 
-pub fn ext_to_mime(ext: &str) -> &'static str {
-    match ext.to_ascii_lowercase().as_str() {
-        "flac" => "audio/flac",
-        "mp3" => "audio/mpeg",
-        "ogg" | "oga" => "audio/ogg",
-        "webm" => "audio/webm",
-        "wav" => "audio/wav",
-        _ => "audio/mp4",
-    }
-}
-
-/// P1-1: Normalize text for matching (Unicode-safe for Persian/Arabic/Latin, strips tags & punctuation).
+/// Normalize text for matching (Unicode-safe for Persian/Arabic/Latin, strips tags & punctuation).
 pub fn normalize_match_text(raw: &str) -> String {
     let mut s = raw.to_lowercase();
     for pat in [
@@ -296,17 +219,23 @@ pub fn normalize_match_text(raw: &str) -> String {
     ] {
         s = s.replace(pat, " ");
     }
-    // Normalize common Persian/Arabic variants (ي -> ی, ك -> ک)
-    s = s.replace('\u{064A}', "\u{06CC}").replace('\u{0643}', "\u{06A9}");
+    s = s
+        .replace('\u{064A}', "\u{06CC}")
+        .replace('\u{0643}', "\u{06A9}");
     let cleaned: String = s
         .chars()
-        .map(|c| if c.is_alphanumeric() || c.is_whitespace() { c } else { ' ' })
+        .map(|c| {
+            if c.is_alphanumeric() || c.is_whitespace() {
+                c
+            } else {
+                ' '
+            }
+        })
         .collect();
     cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// P1-1: Score a candidate against a target track using title, artists, unwanted-version penalties, and duration.
-/// Returns `None` if the candidate is a poor match or duration differs by more than 20s (when both are known).
+/// Score a candidate against a target track using title, artists, unwanted-version penalties, and duration.
 pub fn score_text_match(
     target_title: &str,
     target_artists: &[String],
@@ -323,7 +252,6 @@ pub fn score_text_match(
         return None;
     }
 
-    // Duration gate: reject obvious wrong cuts/previews when both durations are known
     let mut score: i64 = 0;
     if target_duration_secs > 30 && cand_duration_secs > 0 {
         let diff = target_duration_secs.abs_diff(cand_duration_secs);
@@ -337,7 +265,6 @@ pub fn score_text_match(
         }
     }
 
-    // Title word overlap
     let title_words: Vec<&str> = norm_target_title
         .split_whitespace()
         .filter(|w| w.chars().count() >= 2)
@@ -347,14 +274,16 @@ pub fn score_text_match(
     } else if norm_cand_full.contains(&norm_target_title) {
         score += 65;
     } else if !title_words.is_empty() {
-        let hits = title_words.iter().filter(|w| norm_cand_full.contains(*w)).count();
+        let hits = title_words
+            .iter()
+            .filter(|w| norm_cand_full.contains(*w))
+            .count();
         if hits * 2 < title_words.len() {
             return None;
         }
         score += (hits as i64) * 20;
     }
 
-    // Artist overlap
     let mut artist_matched = false;
     for artist in target_artists {
         let norm_a = normalize_match_text(artist);
@@ -365,8 +294,14 @@ pub fn score_text_match(
             score += 45;
             artist_matched = true;
         } else {
-            let a_words: Vec<&str> = norm_a.split_whitespace().filter(|w| w.chars().count() >= 2).collect();
-            let hits = a_words.iter().filter(|w| norm_cand_full.contains(*w)).count();
+            let a_words: Vec<&str> = norm_a
+                .split_whitespace()
+                .filter(|w| w.chars().count() >= 2)
+                .collect();
+            let hits = a_words
+                .iter()
+                .filter(|w| norm_cand_full.contains(*w))
+                .count();
             if hits > 0 {
                 score += (hits as i64) * 15;
                 artist_matched = true;
@@ -377,8 +312,16 @@ pub fn score_text_match(
         score -= 40;
     }
 
-    // Penalize unwanted live/remix/karaoke/slowed/cover versions unless target asks for them
-    for bad in ["live", "remix", "karaoke", "slowed", "reverb", "cover", "instrumental", "8d"] {
+    for bad in [
+        "live",
+        "remix",
+        "karaoke",
+        "slowed",
+        "reverb",
+        "cover",
+        "instrumental",
+        "8d",
+    ] {
         if !norm_target_title.contains(bad) && norm_cand_title.contains(bad) {
             score -= 50;
         }
@@ -389,764 +332,6 @@ pub fn score_text_match(
     } else {
         Some(score)
     }
-}
-
-/// P0-3 + P0-4: Stream audio response directly to a `.part` file on disk, checking Content-Type and magic bytes
-/// on the very first chunk, then atomically renaming to `dest_path`.
-async fn stream_url_to_verified_file(
-    client: &Client,
-    stream: &ResolvedStream,
-    dest_path: &Path,
-) -> Result<u64, String> {
-    let mut req = client.get(&stream.url);
-    if let Some(ref ua) = stream.user_agent {
-        req = req.header("User-Agent", ua);
-    }
-    let mut resp = req.send().await.map_err(|e| format!("net err: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("HTTP {}", resp.status().as_u16()));
-    }
-    if let Some(ct) = resp.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()) {
-        let ct_lower = ct.to_lowercase();
-        if ct_lower.starts_with("text/")
-            || ct_lower.contains("json")
-            || ct_lower.contains("html")
-            || ct_lower.contains("xml")
-        {
-            return Err(format!("invalid content-type ({ct_lower})"));
-        }
-    }
-
-    if let Some(parent) = dest_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let part_path = dest_path.with_extension("part");
-    let _ = std::fs::remove_file(&part_path);
-
-    let mut file = File::create(&part_path).map_err(|e| format!("file err: {e}"))?;
-    let mut header_buf: Vec<u8> = Vec::with_capacity(64);
-    let mut header_checked = false;
-    let mut total_bytes: u64 = 0;
-
-    while let Some(chunk) = resp.chunk().await.map_err(|e| {
-        let _ = std::fs::remove_file(&part_path);
-        format!("stream err: {e}")
-    })? {
-        if !header_checked {
-            header_buf.extend_from_slice(&chunk);
-            if header_buf.len() >= 16 {
-                if !is_valid_audio_magic(&header_buf) {
-                    drop(file);
-                    let _ = std::fs::remove_file(&part_path);
-                    return Err("invalid audio magic bytes".to_string());
-                }
-                header_checked = true;
-            }
-        }
-        file.write_all(&chunk).map_err(|e| {
-            let _ = std::fs::remove_file(&part_path);
-            format!("write err: {e}")
-        })?;
-        total_bytes += chunk.len() as u64;
-    }
-
-    drop(file);
-    if !header_checked || total_bytes <= 4096 {
-        let _ = std::fs::remove_file(&part_path);
-        return Err(format!("short/invalid payload ({total_bytes}B)"));
-    }
-
-    let _ = std::fs::remove_file(dest_path);
-    std::fs::rename(&part_path, dest_path).map_err(|e| {
-        let _ = std::fs::remove_file(&part_path);
-        format!("rename err: {e}")
-    })?;
-    Ok(total_bytes)
-}
-
-/// Download a SoundCloud audio/mpeg HLS (.m3u8) playlist by concatenating its MP3 segments into a verified file.
-async fn stream_hls_mp3_to_verified_file(
-    client: &Client,
-    m3u8_url: &str,
-    dest_path: &Path,
-) -> Result<u64, String> {
-    let resp = client
-        .get(m3u8_url)
-        .timeout(Duration::from_secs(12))
-        .send()
-        .await
-        .map_err(|e| format!("m3u8 net err: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("m3u8 HTTP {}", resp.status().as_u16()));
-    }
-    let playlist = resp.text().await.map_err(|e| format!("m3u8 read err: {e}"))?;
-    let segments: Vec<String> = playlist
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#') && l.starts_with("http"))
-        .map(String::from)
-        .collect();
-    if segments.is_empty() {
-        return Err("empty hls playlist".to_string());
-    }
-
-    if let Some(parent) = dest_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let part_path = dest_path.with_extension("part");
-    let _ = std::fs::remove_file(&part_path);
-    let mut file = File::create(&part_path).map_err(|e| format!("file err: {e}"))?;
-
-    let mut total_bytes: u64 = 0;
-    let mut header_checked = false;
-    for seg_url in segments {
-        let s_resp = client
-            .get(&seg_url)
-            .timeout(Duration::from_secs(15))
-            .send()
-            .await
-            .map_err(|e| {
-                let _ = std::fs::remove_file(&part_path);
-                format!("hls seg err: {e}")
-            })?;
-        if !s_resp.status().is_success() {
-            let _ = std::fs::remove_file(&part_path);
-            return Err(format!("hls seg HTTP {}", s_resp.status().as_u16()));
-        }
-        let bytes = s_resp.bytes().await.map_err(|e| {
-            let _ = std::fs::remove_file(&part_path);
-            format!("hls seg read err: {e}")
-        })?;
-        if !header_checked && bytes.len() >= 12 {
-            if !is_valid_audio_magic(&bytes) {
-                drop(file);
-                let _ = std::fs::remove_file(&part_path);
-                return Err("hls invalid audio magic".to_string());
-            }
-            header_checked = true;
-        }
-        file.write_all(&bytes).map_err(|e| {
-            let _ = std::fs::remove_file(&part_path);
-            format!("write err: {e}")
-        })?;
-        total_bytes += bytes.len() as u64;
-    }
-
-    drop(file);
-    if !header_checked || total_bytes <= 4096 {
-        let _ = std::fs::remove_file(&part_path);
-        return Err(format!("hls short payload ({total_bytes}B)"));
-    }
-
-    let _ = std::fs::remove_file(dest_path);
-    std::fs::rename(&part_path, dest_path).map_err(|e| {
-        let _ = std::fs::remove_file(&part_path);
-        format!("rename err: {e}")
-    })?;
-    Ok(total_bytes)
-}
-
-/// Decode a HiFi-API `/track/` JSON payload into a real CDN media URL + mime type.
-pub fn parse_hifi_track_payload(t_json: &Value, quality_hint: &str) -> Option<(String, String)> {
-    if let Some(direct) = t_json
-        .pointer("/data/OriginalTrackUrl")
-        .or_else(|| t_json.pointer("/OriginalTrackUrl"))
-        .and_then(Value::as_str)
-        .filter(|u| u.starts_with("http"))
-    {
-        let mime = if quality_hint.eq_ignore_ascii_case("LOSSLESS") {
-            "audio/flac".to_string()
-        } else {
-            "audio/mp4".to_string()
-        };
-        return Some((direct.to_string(), mime));
-    }
-
-    let manifest_b64 = t_json
-        .pointer("/data/manifest")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let manifest_mime = t_json
-        .pointer("/data/manifestMimeType")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if !manifest_b64.is_empty() && !manifest_mime.contains("dash+xml") {
-        if let Some(decoded) = decode_base64(manifest_b64) {
-            if let Ok(m_json) = serde_json::from_slice::<Value>(&decoded) {
-                if let Some(stream_url) = m_json
-                    .pointer("/urls/0")
-                    .and_then(Value::as_str)
-                    .filter(|u| u.starts_with("http"))
-                {
-                    let mime = m_json
-                        .get("mimeType")
-                        .and_then(Value::as_str)
-                        .unwrap_or("audio/mp4")
-                        .to_string();
-                    return Some((stream_url.to_string(), mime));
-                }
-            }
-        }
-    }
-    None
-}
-
-async fn get_hifi_hosts(client: &Client) -> Vec<String> {
-    let now_secs = chrono::Utc::now().timestamp().max(0) as u64;
-    {
-        let guard = hifi_cache().read().await;
-        if let Some(cached) = guard
-            .as_ref()
-            .filter(|c| now_secs.saturating_sub(c.fetched_at_secs) < 3600)
-        {
-            return cached.hosts.clone();
-        }
-    }
-
-    let mut hosts: Vec<String> = DEFAULT_HIFI_HOSTS.iter().map(|s| (*s).to_string()).collect();
-
-    if let Ok(resp) = client
-        .get("https://raw.githubusercontent.com/kipavy/spotube-plugin-lossless-sources/main/sources.json")
-        .timeout(Duration::from_secs(6))
-        .send()
-        .await
-    {
-        if resp.status().is_success() {
-            if let Ok(json) = resp.json::<Value>().await {
-                if let Some(arr) = json.get("sources").and_then(Value::as_array) {
-                    let mut live = Vec::new();
-                    for entry in arr {
-                        let typ = entry.get("type").and_then(Value::as_str).unwrap_or("");
-                        // P0-1: Only use hifi-api manifest mirrors (never raw /track/{id} endpoints)
-                        if typ.eq_ignore_ascii_case("monochrome") {
-                            continue;
-                        }
-                        let url = entry
-                            .get("url")
-                            .or_else(|| entry.get("baseUrl"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .trim_end_matches('/')
-                            .to_string();
-                        if url.starts_with("http") && !live.contains(&url) {
-                            live.push(url);
-                        }
-                    }
-                    for d in hosts {
-                        if !live.contains(&d) {
-                            live.push(d);
-                        }
-                    }
-                    hosts = live;
-                }
-            }
-        }
-    }
-
-    let mut guard = hifi_cache().write().await;
-    *guard = Some(CachedHifiHosts {
-        fetched_at_secs: now_secs,
-        hosts: hosts.clone(),
-    });
-    hosts
-}
-
-/// Engine 1: HiFi-API manifest mirrors (real CDN AAC/FLAC URLs, ranked by score + duration).
-async fn try_hifi_engine(
-    client: &Client,
-    track: &SpotifyTrack,
-    quality: &AudioQuality,
-    dest_dir: &Path,
-    file_prefix: &str,
-) -> Result<(ResolvedStream, PathBuf, u64), String> {
-    let hosts = get_hifi_hosts(client).await;
-    let query = format!("{} {}", track.artists.join(" "), track.name);
-    let encoded_q = urlencoding::encode(query.trim());
-    let hifi_quality = match quality {
-        AudioQuality::Low => "LOW",
-        AudioQuality::Medium | AudioQuality::High => "HIGH",
-        AudioQuality::Lossless => "LOSSLESS",
-    };
-    let target_dur = track.duration_ms / 1000;
-    let mut last_err = "no match".to_string();
-
-    for base in hosts.iter().take(6) {
-        let search_url = format!("{base}/search/?s={encoded_q}");
-        let Ok(resp) = client
-            .get(&search_url)
-            .timeout(Duration::from_secs(4))
-            .header("Accept", "application/json")
-            .send()
-            .await
-        else {
-            last_err = "connect err".to_string();
-            continue;
-        };
-        if !resp.status().is_success() {
-            last_err = format!("search HTTP {}", resp.status().as_u16());
-            continue;
-        }
-        let Ok(json) = resp.json::<Value>().await else {
-            continue;
-        };
-        let Some(items) = json
-            .pointer("/data/items")
-            .or_else(|| json.get("items"))
-            .and_then(Value::as_array)
-        else {
-            continue;
-        };
-
-        let mut scored: Vec<(i64, String, String, String)> = Vec::new();
-        for item in items.iter().take(10) {
-            let title = item.get("title").and_then(Value::as_str).unwrap_or("");
-            let artist = item
-                .pointer("/artist/name")
-                .or_else(|| item.pointer("/artists/0/name"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let dur = item.get("duration").and_then(Value::as_u64).unwrap_or(0);
-            let Some(sc) = score_text_match(&track.name, &track.artists, target_dur, title, artist, dur) else {
-                continue;
-            };
-            let Some(tid) = item
-                .get("id")
-                .and_then(|v| v.as_str().map(String::from).or_else(|| v.as_u64().map(|n| n.to_string())))
-                .filter(|s| !s.is_empty())
-            else {
-                continue;
-            };
-            scored.push((sc, tid, title.to_string(), artist.to_string()));
-        }
-        scored.sort_by_key(|a| std::cmp::Reverse(a.0));
-
-        for (_, tid, title, artist) in scored.into_iter().take(2) {
-            let track_url = format!("{base}/track/?id={tid}&quality={hifi_quality}");
-            let Ok(t_resp) = client
-                .get(&track_url)
-                .timeout(Duration::from_secs(8))
-                .header("Accept", "application/json")
-                .send()
-                .await
-            else {
-                continue;
-            };
-            if !t_resp.status().is_success() {
-                last_err = format!("track HTTP {}", t_resp.status().as_u16());
-                continue;
-            }
-            let Ok(t_json) = t_resp.json::<Value>().await else {
-                continue;
-            };
-            let Some((cdn_url, mime)) = parse_hifi_track_payload(&t_json, hifi_quality) else {
-                last_err = "no manifest url".to_string();
-                continue;
-            };
-            let stream = ResolvedStream {
-                url: cdn_url,
-                provider: "hifi".to_string(),
-                source_id: tid.clone(),
-                title: format!("{artist} - {title}"),
-                mime_type: mime.clone(),
-                user_agent: None,
-            };
-            let ext = mime_to_ext(&mime);
-            let dest = dest_dir.join(format!("{file_prefix}_hifi_{tid}.{ext}"));
-            match stream_url_to_verified_file(client, &stream, &dest).await {
-                Ok(size) => return Ok((stream, dest, size)),
-                Err(e) => last_err = format!("cdn {e}"),
-            }
-        }
-    }
-
-    Err(last_err)
-}
-
-async fn fetch_soundcloud_client_id(client: &Client) -> Option<String> {
-    let now_secs = chrono::Utc::now().timestamp().max(0) as u64;
-    {
-        let guard = sc_client_cache().read().await;
-        if let Some(cached) = guard
-            .as_ref()
-            .filter(|c| now_secs.saturating_sub(c.fetched_at_secs) < 21_600)
-        {
-            return Some(cached.client_id.clone());
-        }
-    }
-
-    let html = client
-        .get("https://soundcloud.com/")
-        .timeout(Duration::from_secs(10))
-        .send()
-        .await
-        .ok()?
-        .text()
-        .await
-        .ok()?;
-
-    let mut script_urls: Vec<String> = Vec::new();
-    for part in html.split("src=\"") {
-        if let Some(end) = part.find('"') {
-            let src = &part[..end];
-            if src.starts_with("https://a-v2.sndcdn.com/assets/") && src.ends_with(".js") {
-                script_urls.push(src.to_string());
-            }
-        }
-    }
-
-    for js_url in script_urls.into_iter().rev().take(3) {
-        let Ok(resp) = client.get(&js_url).timeout(Duration::from_secs(10)).send().await else {
-            continue;
-        };
-        let Ok(js) = resp.text().await else {
-            continue;
-        };
-        for needle in ["client_id:\"", "client_id=\"", "client_id:'"] {
-            if let Some(pos) = js.find(needle) {
-                let rest = &js[pos + needle.len()..];
-                if let Some(cid) = rest.split(['"', '\'']).next() {
-                    if cid.len() == 32 && cid.chars().all(|c| c.is_ascii_alphanumeric()) {
-                        let cid_str = cid.to_string();
-                        let mut guard = sc_client_cache().write().await;
-                        *guard = Some(CachedSoundCloudClientId {
-                            fetched_at_secs: now_secs,
-                            client_id: cid_str.clone(),
-                        });
-                        return Some(cid_str);
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
-/// Engine 2: SoundCloud v2 direct progressive MP3 (zero YouTube, Iran/VPN friendly).
-async fn try_soundcloud_engine(
-    client: &Client,
-    track: &SpotifyTrack,
-    dest_dir: &Path,
-    file_prefix: &str,
-) -> Result<(ResolvedStream, PathBuf, u64), String> {
-    let cid = fetch_soundcloud_client_id(client)
-        .await
-        .ok_or_else(|| "no client_id".to_string())?;
-
-    let query = format!("{} {}", track.artists.join(" "), track.name);
-    let search_url = format!(
-        "https://api-v2.soundcloud.com/search/tracks?q={}&client_id={}&limit=20",
-        urlencoding::encode(query.trim()),
-        urlencoding::encode(&cid)
-    );
-    let resp = client
-        .get(&search_url)
-        .timeout(Duration::from_secs(10))
-        .header("Accept", "application/json")
-        .send()
-        .await
-        .map_err(|e| format!("net err: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("search HTTP {}", resp.status().as_u16()));
-    }
-    let json: Value = resp.json().await.map_err(|e| format!("json err: {e}"))?;
-    let collection = json
-        .get("collection")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "no results".to_string())?;
-
-    let target_dur = track.duration_ms / 1000;
-    let mut scored: Vec<(i64, &Value)> = Vec::new();
-    for item in collection.iter().take(20) {
-        let policy = item.get("policy").and_then(Value::as_str).unwrap_or("ALLOW");
-        if policy.eq_ignore_ascii_case("BLOCK") || policy.eq_ignore_ascii_case("SNIP") {
-            continue;
-        }
-        let duration = item.get("duration").and_then(Value::as_u64).unwrap_or(0);
-        let full_duration = item.get("full_duration").and_then(Value::as_u64).unwrap_or(duration);
-        if full_duration > 45_000 && duration <= 35_000 {
-            continue;
-        }
-        let title = item.get("title").and_then(Value::as_str).unwrap_or("");
-        let user = item.pointer("/user/username").and_then(Value::as_str).unwrap_or("");
-        if let Some(sc) = score_text_match(&track.name, &track.artists, target_dur, title, user, duration / 1000) {
-            scored.push((sc, item));
-        }
-    }
-    scored.sort_by_key(|a| std::cmp::Reverse(a.0));
-
-    let mut last_err = "no free mp3/hls stream".to_string();
-    for (_, item) in scored.into_iter().take(8) {
-        let Some(transcodings) = item.pointer("/media/transcodings").and_then(Value::as_array) else {
-            continue;
-        };
-        // Prefer progressive MP3 first, then HLS audio/mpeg (which SoundCloud uses for most tracks)
-        let picked = transcodings
-            .iter()
-            .find(|t| {
-                t.pointer("/format/protocol").and_then(Value::as_str) == Some("progressive")
-                    && !t.get("snipped").and_then(Value::as_bool).unwrap_or(false)
-            })
-            .or_else(|| {
-                transcodings.iter().find(|t| {
-                    t.pointer("/format/protocol").and_then(Value::as_str) == Some("hls")
-                        && t.pointer("/format/mime_type")
-                            .and_then(Value::as_str)
-                            .map(|m| m.contains("mpeg"))
-                            .unwrap_or(false)
-                        && !t.get("snipped").and_then(Value::as_bool).unwrap_or(false)
-                })
-            })
-            .or_else(|| {
-                transcodings.iter().find(|t| {
-                    t.pointer("/format/protocol").and_then(Value::as_str) == Some("progressive")
-                })
-            })
-            .or_else(|| {
-                transcodings.iter().find(|t| {
-                    t.pointer("/format/protocol").and_then(Value::as_str) == Some("hls")
-                        && t.pointer("/format/mime_type")
-                            .and_then(Value::as_str)
-                            .map(|m| m.contains("mpeg"))
-                            .unwrap_or(false)
-                })
-            });
-
-        let Some(transcoding) = picked else {
-            continue;
-        };
-        let is_hls = transcoding.pointer("/format/protocol").and_then(Value::as_str) == Some("hls");
-        let Some(t_url) = transcoding.get("url").and_then(Value::as_str) else {
-            continue;
-        };
-        let track_auth = item.get("track_authorization").and_then(Value::as_str).unwrap_or("");
-        let sep = if t_url.contains('?') { '&' } else { '?' };
-        let resolve_url = if track_auth.is_empty() {
-            format!("{t_url}{sep}client_id={cid}")
-        } else {
-            format!(
-                "{t_url}{sep}client_id={cid}&track_authorization={}",
-                urlencoding::encode(track_auth)
-            )
-        };
-
-        let Ok(r_resp) = client.get(&resolve_url).timeout(Duration::from_secs(8)).header("Origin", "https://soundcloud.com").header("Referer", "https://soundcloud.com/").send().await else {
-            continue;
-        };
-        if !r_resp.status().is_success() {
-            last_err = format!("resolve HTTP {}", r_resp.status().as_u16());
-            continue;
-        }
-        let Ok(r_json) = r_resp.json::<Value>().await else {
-            continue;
-        };
-        let Some(cdn_url) = r_json.get("url").and_then(Value::as_str).filter(|u| u.starts_with("http")) else {
-            continue;
-        };
-
-        let sid = item.get("id").and_then(Value::as_u64).map(|n| n.to_string()).unwrap_or_else(|| "sc".to_string());
-        let title = item.get("title").and_then(Value::as_str).unwrap_or(&track.name).to_string();
-        let stream = ResolvedStream {
-            url: cdn_url.to_string(),
-            provider: if is_hls { "soundcloud-hls".to_string() } else { "soundcloud".to_string() },
-            source_id: sid.clone(),
-            title,
-            mime_type: "audio/mpeg".to_string(),
-            user_agent: None,
-        };
-        let dest = dest_dir.join(format!("{file_prefix}_sc_{sid}.mp3"));
-        let dl_res = if is_hls {
-            stream_hls_mp3_to_verified_file(client, cdn_url, &dest).await
-        } else {
-            stream_url_to_verified_file(client, &stream, &dest).await
-        };
-        match dl_res {
-            Ok(size) => return Ok((stream, dest, size)),
-            Err(e) => last_err = format!("cdn {e}"),
-        }
-    }
-
-    Err(last_err)
-}
-
-/// Official JioSaavn Direct API (www.jiosaavn.com/api.php — no dead third-party wrappers, 320kbps AAC/M4A).
-async fn try_jiosaavn_engine(
-    client: &Client,
-    track: &SpotifyTrack,
-    quality: &AudioQuality,
-    dest_dir: &Path,
-    file_prefix: &str,
-) -> Result<(ResolvedStream, PathBuf, u64), String> {
-    let query = format!("{} {}", track.artists.join(" "), track.name);
-    let search_url = format!(
-        "https://www.jiosaavn.com/api.php?__call=search.getResults&_format=json&_marker=0&api_version=4&ctx=web6dot0&n=10&p=1&q={}",
-        urlencoding::encode(query.trim())
-    );
-    let resp = client
-        .get(&search_url)
-        .timeout(Duration::from_secs(10))
-        .header("Accept", "application/json")
-        .header("Referer", "https://www.jiosaavn.com/")
-        .send()
-        .await
-        .map_err(|e| format!("net err: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("search HTTP {}", resp.status().as_u16()));
-    }
-    let text = resp.text().await.map_err(|e| format!("read err: {e}"))?;
-    let json: Value = serde_json::from_str(text.trim()).map_err(|e| format!("json err: {e}"))?;
-    let results = json
-        .get("results")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "no results".to_string())?;
-
-    let target_dur = track.duration_ms / 1000;
-    let mut scored: Vec<(i64, &Value)> = Vec::new();
-    for song in results {
-        let sname = song
-            .get("title")
-            .or_else(|| song.get("song"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let primary_artist = song
-            .pointer("/more_info/artistMap/primary_artists/0/name")
-            .or_else(|| song.get("subtitle"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let dur = song
-            .pointer("/more_info/duration")
-            .or_else(|| song.get("duration"))
-            .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
-            .unwrap_or(0);
-        if let Some(sc) = score_text_match(&track.name, &track.artists, target_dur, sname, primary_artist, dur) {
-            scored.push((sc, song));
-        }
-    }
-    scored.sort_by_key(|a| std::cmp::Reverse(a.0));
-
-    let preferred_bitrate = match quality {
-        AudioQuality::Low => "96",
-        AudioQuality::Medium => "160",
-        AudioQuality::High | AudioQuality::Lossless => "320",
-    };
-
-    let mut last_err = "no match".to_string();
-    for (_, song) in scored.into_iter().take(3) {
-        let Some(enc_url) = song
-            .pointer("/more_info/encrypted_media_url")
-            .or_else(|| song.get("encrypted_media_url"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        else {
-            continue;
-        };
-        let has_320 = song
-            .pointer("/more_info/320kbps")
-            .and_then(Value::as_str)
-            .map(|v| v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
-        let bitrate = if preferred_bitrate == "320" && !has_320 {
-            "160"
-        } else {
-            preferred_bitrate
-        };
-
-        let token_url = format!(
-            "https://www.jiosaavn.com/api.php?__call=song.generateAuthToken&url={}&bitrate={}&api_version=4&_format=json&ctx=web6dot0&_marker=0",
-            urlencoding::encode(enc_url),
-            bitrate
-        );
-        let Ok(t_resp) = client
-            .get(&token_url)
-            .timeout(Duration::from_secs(10))
-            .header("Accept", "application/json")
-            .header("Referer", "https://www.jiosaavn.com/")
-            .send()
-            .await
-        else {
-            last_err = "auth token net err".to_string();
-            continue;
-        };
-        if !t_resp.status().is_success() {
-            last_err = format!("auth token HTTP {}", t_resp.status().as_u16());
-            continue;
-        }
-        let Ok(t_text) = t_resp.text().await else {
-            continue;
-        };
-        let Ok(t_json) = serde_json::from_str::<Value>(t_text.trim()) else {
-            continue;
-        };
-        let Some(auth_url) = t_json
-            .get("auth_url")
-            .and_then(Value::as_str)
-            .filter(|u| u.starts_with("http"))
-        else {
-            last_err = "no auth_url".to_string();
-            continue;
-        };
-
-        let sid = song.get("id").and_then(Value::as_str).unwrap_or("saavn").to_string();
-        let sname = song
-            .get("title")
-            .or_else(|| song.get("song"))
-            .and_then(Value::as_str)
-            .unwrap_or(&track.name)
-            .to_string();
-        let stream = ResolvedStream {
-            url: auth_url.to_string(),
-            provider: "jiosaavn".to_string(),
-            source_id: sid.clone(),
-            title: sname,
-            mime_type: "audio/mp4".to_string(),
-            user_agent: None,
-        };
-        let dest = dest_dir.join(format!("{file_prefix}_saavn_{sid}.m4a"));
-        match stream_url_to_verified_file(client, &stream, &dest).await {
-            Ok(size) => return Ok((stream, dest, size)),
-            Err(e) => last_err = format!("cdn {e}"),
-        }
-    }
-
-    Err(last_err)
-}
-
-async fn fetch_anonymous_visitor_data(client: &Client) -> Option<String> {
-    let now_secs = chrono::Utc::now().timestamp().max(0) as u64;
-    {
-        let guard = visitor_cache().read().await;
-        if let Some(cached) = guard
-            .as_ref()
-            .filter(|c| now_secs.saturating_sub(c.fetched_at_secs) < 3600)
-        {
-            return Some(cached.visitor_id.clone());
-        }
-    }
-
-    let resp = client
-        .get("https://www.youtube.com/sw.js_data")
-        .timeout(Duration::from_secs(8))
-        .header("Accept", "application/json")
-        .send()
-        .await
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    let text = resp.text().await.ok()?;
-    let trimmed = text.trim_start_matches(")]}'").trim();
-    let json: Value = serde_json::from_str(trimmed).ok()?;
-    let visitor = json
-        .pointer("/0/2/0/0/13")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())?
-        .to_string();
-
-    let mut guard = visitor_cache().write().await;
-    *guard = Some(CachedVisitorData {
-        fetched_at_secs: now_secs,
-        visitor_id: visitor.clone(),
-    });
-    Some(visitor)
 }
 
 pub fn score_candidate(track: &SpotifyTrack, candidate: &AudioCandidate) -> i64 {
@@ -1195,8 +380,14 @@ fn collect_innertube_videos(val: &Value, out: &mut Vec<AudioCandidate>) {
                             .and_then(Value::as_str)
                             .unwrap_or("")
                             .to_string();
-                        let dur_text = vr.pointer("/lengthText/simpleText").and_then(Value::as_str).unwrap_or("");
-                        let thumb = vr.pointer("/thumbnail/thumbnails/0/url").and_then(Value::as_str).map(String::from);
+                        let dur_text = vr
+                            .pointer("/lengthText/simpleText")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let thumb = vr
+                            .pointer("/thumbnail/thumbnails/0/url")
+                            .and_then(Value::as_str)
+                            .map(String::from);
                         out.push(AudioCandidate {
                             provider: "youtube".to_string(),
                             source_id: vid.to_string(),
@@ -1283,7 +474,7 @@ async fn search_innertube(client: &Client, query: &str) -> Vec<AudioCandidate> {
 
     if let Ok(resp) = client
         .post("https://music.youtube.com/youtubei/v1/search?prettyPrint=false")
-        .timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(3))
         .header("Origin", "https://music.youtube.com")
         .header("Referer", "https://music.youtube.com/")
         .json(&ytm_body)
@@ -1300,40 +491,24 @@ async fn search_innertube(client: &Client, query: &str) -> Vec<AudioCandidate> {
             }
         }
     }
-
-    let yt_body = serde_json::json!({
-        "context": {
-            "client": {
-                "clientName": "WEB",
-                "clientVersion": "2.20250205.01.00",
-                "hl": "en",
-                "gl": "US"
-            }
-        },
-        "query": query
-    });
-
-    if let Ok(resp) = client
-        .post("https://www.youtube.com/youtubei/v1/search?prettyPrint=false")
-        .timeout(Duration::from_secs(10))
-        .header("Origin", "https://www.youtube.com")
-        .header("Referer", "https://www.youtube.com/")
-        .json(&yt_body)
-        .send()
-        .await
-    {
-        if resp.status().is_success() {
-            if let Ok(json) = resp.json::<Value>().await {
-                let mut items = Vec::new();
-                collect_innertube_videos(&json, &mut items);
-                if !items.is_empty() {
-                    return items;
-                }
-            }
-        }
-    }
-
     Vec::new()
+}
+
+/// Fast (< 2.5s) video ID lookup before streaming. If InnerTube search is slow or blocked,
+/// returns `None` immediately so `yt-dlp` resolves `ytsearch1:` inline without wasting time.
+pub async fn fast_resolve_youtube_id(
+    client: &Client,
+    track: &SpotifyTrack,
+) -> Option<AudioCandidate> {
+    let query = format!("{} - {} official audio", track.artists.join(" "), track.name);
+    let mut items = tokio::time::timeout(Duration::from_millis(2400), search_innertube(client, &query))
+        .await
+        .unwrap_or_default();
+    if items.is_empty() {
+        return None;
+    }
+    items.sort_by_key(|c| -score_candidate(track, c));
+    items.into_iter().next()
 }
 
 pub async fn search_candidates(
@@ -1343,30 +518,12 @@ pub async fn search_candidates(
 ) -> AppResult<Vec<AudioCandidate>> {
     let query = format!("{} - {} audio", track.artists.join(" "), track.name);
 
-    let mut yt_items = tokio::time::timeout(Duration::from_secs(7), search_innertube(client, &query))
+    let mut yt_items = tokio::time::timeout(Duration::from_secs(4), search_innertube(client, &query))
         .await
         .unwrap_or_default();
     if !yt_items.is_empty() {
         yt_items.sort_by_key(|c| -score_candidate(track, c));
         return Ok(yt_items);
-    }
-
-    for base in PIPED_INSTANCES.iter().take(2) {
-        let url = format!(
-            "{base}/search?q={}&filter=music_songs",
-            urlencoding::encode(&query)
-        );
-        if let Ok(resp) = client.get(&url).timeout(Duration::from_secs(5)).send().await {
-            if resp.status().is_success() {
-                if let Ok(json) = resp.json::<Value>().await {
-                    let mut items = parse_piped_search(&json);
-                    if !items.is_empty() {
-                        items.sort_by_key(|c| -score_candidate(track, c));
-                        return Ok(items);
-                    }
-                }
-            }
-        }
     }
 
     let proxy_arg = proxy.effective_cli_proxy_arg();
@@ -1380,39 +537,11 @@ pub async fn search_candidates(
     }
 
     Err(AppError::Spotify(
-        "No audio sources reachable. Check your Proxy/VPN settings in Settings.".to_string(),
+        "No audio sources reachable. Check your V2Ray/Proxy settings in Settings.".to_string(),
     ))
 }
 
-fn parse_piped_search(json: &Value) -> Vec<AudioCandidate> {
-    let mut out = Vec::new();
-    let Some(items) = json.get("items").and_then(Value::as_array) else {
-        return out;
-    };
-    for item in items.iter().take(10) {
-        let url = item.get("url").and_then(Value::as_str).unwrap_or("");
-        let source_id = url
-            .split("v=")
-            .nth(1)
-            .unwrap_or("")
-            .split('&')
-            .next()
-            .unwrap_or("")
-            .to_string();
-        if source_id.is_empty() {
-            continue;
-        }
-        out.push(AudioCandidate {
-            provider: "piped".to_string(),
-            source_id,
-            title: item.get("title").and_then(Value::as_str).unwrap_or("Unknown").to_string(),
-            uploader: item.get("uploaderName").and_then(Value::as_str).unwrap_or("").to_string(),
-            duration_secs: item.get("duration").and_then(Value::as_u64).unwrap_or(0),
-            thumbnail_url: item.get("thumbnail").and_then(Value::as_str).map(String::from),
-        });
-    }
-    out
-}
+// ---------- Managed Binaries: yt-dlp, Deno, FFmpeg ----------
 
 fn ytdlp_managed_path() -> PathBuf {
     let bin_name = if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" };
@@ -1432,17 +561,49 @@ fn ffmpeg_managed_path() -> PathBuf {
 fn apply_proxy_env(cmd: &mut Command, proxy_arg: &Option<String>) {
     match proxy_arg.as_deref() {
         Some("") => {
-            for k in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"] {
+            for k in [
+                "HTTP_PROXY",
+                "HTTPS_PROXY",
+                "ALL_PROXY",
+                "http_proxy",
+                "https_proxy",
+                "all_proxy",
+            ] {
                 cmd.env_remove(k);
             }
         }
         Some(p) => {
-            for k in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"] {
+            for k in [
+                "HTTP_PROXY",
+                "HTTPS_PROXY",
+                "ALL_PROXY",
+                "http_proxy",
+                "https_proxy",
+                "all_proxy",
+            ] {
                 cmd.env(k, p);
             }
         }
         None => {}
     }
+}
+
+fn find_ytdlp_binary() -> Option<PathBuf> {
+    let managed = ytdlp_managed_path();
+    if managed.metadata().map(|m| m.len() > 1_000_000).unwrap_or(false) {
+        return Some(managed);
+    }
+    let mut probe = Command::new("yt-dlp");
+    apply_no_window(&mut probe);
+    if probe
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+    {
+        return Some(PathBuf::from("yt-dlp"));
+    }
+    None
 }
 
 fn find_deno_binary() -> Option<PathBuf> {
@@ -1452,7 +613,12 @@ fn find_deno_binary() -> Option<PathBuf> {
     }
     let mut probe = Command::new("deno");
     apply_no_window(&mut probe);
-    if probe.arg("--version").output().map(|o| o.status.success()).unwrap_or(false) {
+    if probe
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+    {
         return Some(PathBuf::from("deno"));
     }
     None
@@ -1465,7 +631,12 @@ fn find_ffmpeg_binary() -> Option<PathBuf> {
     }
     let mut probe = Command::new("ffmpeg");
     apply_no_window(&mut probe);
-    if probe.arg("-version").output().map(|o| o.status.success()).unwrap_or(false) {
+    if probe
+        .arg("-version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+    {
         return Some(PathBuf::from("ffmpeg"));
     }
     None
@@ -1473,7 +644,6 @@ fn find_ffmpeg_binary() -> Option<PathBuf> {
 
 fn extract_zip_archive(zip_path: &Path, dest_dir: &Path) -> bool {
     let _ = std::fs::create_dir_all(dest_dir);
-    // Windows 10/11 includes `tar.exe` which extracts large ZIPs 10x faster than PowerShell Expand-Archive
     let mut tar_cmd = Command::new("tar");
     apply_no_window(&mut tar_cmd);
     tar_cmd.arg("-xf").arg(zip_path).arg("-C").arg(dest_dir);
@@ -1492,7 +662,9 @@ fn extract_zip_archive(zip_path: &Path, dest_dir: &Path) -> bool {
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            &format!("Expand-Archive -LiteralPath '{zip_arg}' -DestinationPath '{dir_arg}' -Force"),
+            &format!(
+                "Expand-Archive -LiteralPath '{zip_arg}' -DestinationPath '{dir_arg}' -Force"
+            ),
         ]);
         if ps.output().map(|o| o.status.success()).unwrap_or(false) {
             return true;
@@ -1522,149 +694,6 @@ fn find_file_recursive(dir: &Path, target_name: &str) -> Option<PathBuf> {
     None
 }
 
-/// yt-dlp needs a JavaScript runtime to solve YouTube challenges. Download Deno next to yt-dlp (Windows).
-async fn ensure_deno_binary(client: &Client) -> Option<PathBuf> {
-    if let Some(existing) = find_deno_binary() {
-        return Some(existing);
-    }
-    if !cfg!(windows) {
-        return None;
-    }
-    let managed = deno_managed_path();
-    let url = "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip";
-    let resp = client
-        .get(url)
-        .timeout(Duration::from_secs(300))
-        .send()
-        .await
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    let bytes = resp.bytes().await.ok()?;
-    if bytes.len() < 10_000_000 {
-        return None;
-    }
-    let bin_dir = managed.parent()?.to_path_buf();
-    std::fs::create_dir_all(&bin_dir).ok()?;
-    let zip_path = bin_dir.join("deno.zip");
-    std::fs::write(&zip_path, &bytes).ok()?;
-
-    let zip_clone = zip_path.clone();
-    let bin_clone = bin_dir.clone();
-    let unpacked = tokio::task::spawn_blocking(move || extract_zip_archive(&zip_clone, &bin_clone))
-        .await
-        .unwrap_or(false);
-    let _ = std::fs::remove_file(&zip_path);
-    if unpacked && managed.exists() {
-        Some(managed)
-    } else {
-        None
-    }
-}
-
-/// Auto-manage `ffmpeg.exe` on Windows so `yt-dlp` can remux YouTube DASH M4A, HLS AAC, and convert WebM/Ogg Opus.
-async fn ensure_ffmpeg_binary(client: &Client) -> Option<PathBuf> {
-    if let Some(existing) = find_ffmpeg_binary() {
-        return Some(existing);
-    }
-    if !cfg!(windows) {
-        return None;
-    }
-    let managed = ffmpeg_managed_path();
-    let url = "https://github.com/yt-dlp/FFmpeg-Builds/releases/latest/download/ffmpeg-master-latest-win64-gpl.zip";
-    let resp = client
-        .get(url)
-        .timeout(Duration::from_secs(420))
-        .send()
-        .await
-        .ok()?;
-    if !resp.status().is_success() {
-        append_diag_log(&format!("ffmpeg download failed: HTTP {}", resp.status().as_u16()));
-        return None;
-    }
-    let bytes = resp.bytes().await.ok()?;
-    if bytes.len() < 15_000_000 {
-        append_diag_log(&format!("ffmpeg download too small: {} bytes", bytes.len()));
-        return None;
-    }
-    let bin_dir = managed.parent()?.to_path_buf();
-    std::fs::create_dir_all(&bin_dir).ok()?;
-    let zip_path = bin_dir.join("ffmpeg_dl.zip");
-    let extract_dir = bin_dir.join("ffmpeg_extract_tmp");
-    let _ = std::fs::remove_dir_all(&extract_dir);
-    std::fs::write(&zip_path, &bytes).ok()?;
-
-    let zip_clone = zip_path.clone();
-    let ext_clone = extract_dir.clone();
-    let bin_clone = bin_dir.clone();
-    let installed = tokio::task::spawn_blocking(move || {
-        let ok = extract_zip_archive(&zip_clone, &ext_clone);
-        let _ = std::fs::remove_file(&zip_clone);
-        if !ok {
-            let _ = std::fs::remove_dir_all(&ext_clone);
-            return false;
-        }
-        for exe_name in ["ffmpeg.exe", "ffprobe.exe"] {
-            if let Some(found) = find_file_recursive(&ext_clone, exe_name) {
-                let target = bin_clone.join(exe_name);
-                let _ = std::fs::remove_file(&target);
-                let _ = std::fs::rename(&found, &target).or_else(|_| std::fs::copy(&found, &target).map(|_| ()));
-            }
-        }
-        let _ = std::fs::remove_dir_all(&ext_clone);
-        bin_clone.join("ffmpeg.exe").exists()
-    })
-    .await
-    .unwrap_or(false);
-
-    if installed && managed.exists() {
-        append_diag_log("ffmpeg.exe installed successfully into managed bin directory");
-        Some(managed)
-    } else {
-        append_diag_log("ffmpeg.exe extraction failed");
-        None
-    }
-}
-
-fn spawn_background_tool_fetches(client: &Client) {
-    if find_deno_binary().is_none() {
-        static DENO_FETCH_STARTED: AtomicBool = AtomicBool::new(false);
-        if !DENO_FETCH_STARTED.swap(true, Ordering::SeqCst) {
-            let c = client.clone();
-            tokio::spawn(async move {
-                if ensure_deno_binary(&c).await.is_none() {
-                    DENO_FETCH_STARTED.store(false, Ordering::SeqCst);
-                }
-            });
-        }
-    }
-    if find_ffmpeg_binary().is_none() {
-        static FFMPEG_FETCH_STARTED: AtomicBool = AtomicBool::new(false);
-        if !FFMPEG_FETCH_STARTED.swap(true, Ordering::SeqCst) {
-            let c = client.clone();
-            tokio::spawn(async move {
-                if ensure_ffmpeg_binary(&c).await.is_none() {
-                    FFMPEG_FETCH_STARTED.store(false, Ordering::SeqCst);
-                }
-            });
-        }
-    }
-}
-
-fn find_ytdlp_binary() -> Option<PathBuf> {
-    let managed = ytdlp_managed_path();
-    if managed.exists() && managed.metadata().map(|m| m.len() > 1_000_000).unwrap_or(false) {
-        return Some(managed);
-    }
-    let mut probe = Command::new("yt-dlp");
-    apply_no_window(&mut probe);
-    if probe.arg("--version").output().map(|o| o.status.success()).unwrap_or(false) {
-        return Some(PathBuf::from("yt-dlp"));
-    }
-    None
-}
-
 async fn ensure_ytdlp_binary(client: &Client) -> Option<PathBuf> {
     let managed = ytdlp_managed_path();
     let fresh = managed
@@ -1673,7 +702,7 @@ async fn ensure_ytdlp_binary(client: &Client) -> Option<PathBuf> {
         .filter(|m| m.len() > 1_000_000)
         .and_then(|m| m.modified().ok())
         .and_then(|t| t.elapsed().ok())
-        .map(|age| age < Duration::from_secs(3 * 24 * 3600))
+        .map(|age| age < Duration::from_secs(5 * 24 * 3600))
         .unwrap_or(false);
     if fresh {
         return Some(managed);
@@ -1723,6 +752,107 @@ async fn download_ytdlp(client: &Client) -> Option<PathBuf> {
     Some(dest)
 }
 
+async fn ensure_deno_binary(client: &Client) -> Option<PathBuf> {
+    if let Some(existing) = find_deno_binary() {
+        return Some(existing);
+    }
+    if !cfg!(windows) {
+        return None;
+    }
+    let managed = deno_managed_path();
+    let url =
+        "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip";
+    let resp = client
+        .get(url)
+        .timeout(Duration::from_secs(300))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = resp.bytes().await.ok()?;
+    if bytes.len() < 10_000_000 {
+        return None;
+    }
+    let bin_dir = managed.parent()?.to_path_buf();
+    std::fs::create_dir_all(&bin_dir).ok()?;
+    let zip_path = bin_dir.join("deno.zip");
+    std::fs::write(&zip_path, &bytes).ok()?;
+
+    let zip_clone = zip_path.clone();
+    let bin_clone = bin_dir.clone();
+    let unpacked = tokio::task::spawn_blocking(move || extract_zip_archive(&zip_clone, &bin_clone))
+        .await
+        .unwrap_or(false);
+    let _ = std::fs::remove_file(&zip_path);
+    if unpacked && managed.exists() {
+        Some(managed)
+    } else {
+        None
+    }
+}
+
+async fn ensure_ffmpeg_binary(client: &Client) -> Option<PathBuf> {
+    if let Some(existing) = find_ffmpeg_binary() {
+        return Some(existing);
+    }
+    if !cfg!(windows) {
+        return None;
+    }
+    let managed = ffmpeg_managed_path();
+    let url = "https://github.com/yt-dlp/FFmpeg-Builds/releases/latest/download/ffmpeg-master-latest-win64-gpl.zip";
+    let resp = client
+        .get(url)
+        .timeout(Duration::from_secs(420))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = resp.bytes().await.ok()?;
+    if bytes.len() < 15_000_000 {
+        return None;
+    }
+    let bin_dir = managed.parent()?.to_path_buf();
+    std::fs::create_dir_all(&bin_dir).ok()?;
+    let zip_path = bin_dir.join("ffmpeg_dl.zip");
+    let extract_dir = bin_dir.join("ffmpeg_extract_tmp");
+    let _ = std::fs::remove_dir_all(&extract_dir);
+    std::fs::write(&zip_path, &bytes).ok()?;
+
+    let zip_clone = zip_path.clone();
+    let ext_clone = extract_dir.clone();
+    let bin_clone = bin_dir.clone();
+    let installed = tokio::task::spawn_blocking(move || {
+        let ok = extract_zip_archive(&zip_clone, &ext_clone);
+        let _ = std::fs::remove_file(&zip_clone);
+        if !ok {
+            let _ = std::fs::remove_dir_all(&ext_clone);
+            return false;
+        }
+        for exe_name in ["ffmpeg.exe", "ffprobe.exe"] {
+            if let Some(found) = find_file_recursive(&ext_clone, exe_name) {
+                let target = bin_clone.join(exe_name);
+                let _ = std::fs::remove_file(&target);
+                let _ = std::fs::rename(&found, &target)
+                    .or_else(|_| std::fs::copy(&found, &target).map(|_| ()));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&ext_clone);
+        bin_clone.join("ffmpeg.exe").exists()
+    })
+    .await
+    .unwrap_or(false);
+
+    if installed && managed.exists() {
+        Some(managed)
+    } else {
+        None
+    }
+}
+
 fn search_with_ytdlp(query: &str, proxy_arg: Option<String>) -> AppResult<Vec<AudioCandidate>> {
     let Some(bin) = find_ytdlp_binary() else {
         return Ok(Vec::new());
@@ -1754,14 +884,22 @@ fn search_with_ytdlp(query: &str, proxy_arg: Option<String>) -> AppResult<Vec<Au
                 items.push(AudioCandidate {
                     provider: "yt-dlp".to_string(),
                     source_id: id.to_string(),
-                    title: val.get("title").and_then(Value::as_str).unwrap_or("Unknown").to_string(),
+                    title: val
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Unknown")
+                        .to_string(),
                     uploader: val
                         .get("uploader")
                         .or_else(|| val.get("channel"))
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_string(),
-                    duration_secs: val.get("duration").and_then(Value::as_f64).map(|d| d as u64).unwrap_or(0),
+                    duration_secs: val
+                        .get("duration")
+                        .and_then(Value::as_f64)
+                        .map(|d| d as u64)
+                        .unwrap_or(0),
                     thumbnail_url: val.get("thumbnail").and_then(Value::as_str).map(String::from),
                 });
             }
@@ -1770,8 +908,7 @@ fn search_with_ytdlp(query: &str, proxy_arg: Option<String>) -> AppResult<Vec<Au
     Ok(items)
 }
 
-/// Inspect `youtube_cookies.txt` (without ever exposing cookie secret values) and auto-convert
-/// Cookie-Editor JSON exports into Netscape `cookies.txt` format if needed.
+/// Inspect `youtube_cookies.txt` (without exposing secret values) and auto-convert Cookie-Editor JSON exports.
 fn prepare_and_inspect_youtube_cookies() -> (Option<PathBuf>, String) {
     let raw_path = app_data_dir().join("youtube_cookies.txt");
     let Ok(content) = std::fs::read_to_string(&raw_path) else {
@@ -1783,17 +920,29 @@ fn prepare_and_inspect_youtube_cookies() -> (Option<PathBuf>, String) {
     }
     let is_json = trimmed.starts_with('[');
 
-    // Auto-convert JSON array cookies (e.g. from Cookie-Editor default JSON export) into Netscape format
     let netscape_text = if is_json {
         let Ok(arr) = serde_json::from_str::<Vec<Value>>(trimmed) else {
-            return (None, "Invalid JSON in youtube_cookies.txt (export as Netscape format)".to_string());
+            return (
+                None,
+                "Invalid JSON in youtube_cookies.txt (export as Netscape format)".to_string(),
+            );
         };
         let mut lines = vec!["# Netscape HTTP Cookie File".to_string()];
         for obj in arr {
-            let Some(domain) = obj.get("domain").and_then(Value::as_str) else { continue };
-            let Some(name) = obj.get("name").and_then(Value::as_str) else { continue };
-            let Some(value) = obj.get("value").and_then(Value::as_str) else { continue };
-            let include_sub = if domain.starts_with('.') { "TRUE" } else { "FALSE" };
+            let Some(domain) = obj.get("domain").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(name) = obj.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(value) = obj.get("value").and_then(Value::as_str) else {
+                continue;
+            };
+            let include_sub = if domain.starts_with('.') {
+                "TRUE"
+            } else {
+                "FALSE"
+            };
             let path = obj.get("path").and_then(Value::as_str).unwrap_or("/");
             let secure = if obj.get("secure").and_then(Value::as_bool).unwrap_or(true) {
                 "TRUE"
@@ -1806,7 +955,9 @@ fn prepare_and_inspect_youtube_cookies() -> (Option<PathBuf>, String) {
                 .map(|v| v as i64)
                 .unwrap_or(0)
                 .max(0);
-            lines.push(format!("{domain}\t{include_sub}\t{path}\t{secure}\t{expiry}\t{name}\t{value}"));
+            lines.push(format!(
+                "{domain}\t{include_sub}\t{path}\t{secure}\t{expiry}\t{name}\t{value}"
+            ));
         }
         let converted = lines.join("\n") + "\n";
         let conv_path = app_data_dir().join("youtube_cookies_netscape.txt");
@@ -1858,7 +1009,8 @@ fn prepare_and_inspect_youtube_cookies() -> (Option<PathBuf>, String) {
     if yt_count == 0 {
         return (
             None,
-            "No YouTube/Google tab-separated entries found (re-export in Netscape format)".to_string(),
+            "No YouTube/Google tab-separated entries found (re-export in Netscape format)"
+                .to_string(),
         );
     }
     let detail = if has_auth {
@@ -1871,305 +1023,390 @@ fn prepare_and_inspect_youtube_cookies() -> (Option<PathBuf>, String) {
     (Some(active_path), detail)
 }
 
-fn pick_best_innertube_audio(json: &Value, quality: &AudioQuality) -> Option<(String, String)> {
-    let formats = json
-        .pointer("/streamingData/adaptiveFormats")
-        .and_then(Value::as_array)?;
-    let target_bitrate: u64 = match quality {
-        AudioQuality::Low => 96_000,
-        AudioQuality::Medium => 160_000,
-        AudioQuality::High | AudioQuality::Lossless => 256_000,
+fn build_ytdlp_auth_args() -> (String, Vec<String>) {
+    let (cookie_file_opt, _) = prepare_and_inspect_youtube_cookies();
+    if let Some(cpath) = cookie_file_opt {
+        return (
+            "Live Stream · yt-dlp".to_string(),
+            vec!["--cookies".to_string(), cpath.to_string_lossy().to_string()],
+        );
+    }
+    if let Some(browser) = std::fs::read_to_string(app_data_dir().join("youtube_browser.txt"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        return (
+            "Live Stream · yt-dlp".to_string(),
+            vec!["--cookies-from-browser".to_string(), browser],
+        );
+    }
+    (
+        "Live Stream · yt-dlp".to_string(),
+        vec![
+            "--extractor-args".to_string(),
+            "youtube:player_client=android_vr,ios".to_string(),
+        ],
+    )
+}
+
+// ---------- Single Ultra-Fast Real-Time Streaming Engine (`yt-dlp | ffmpeg -> rodio`) ----------
+
+/// Spawn `yt-dlp -o - | ffmpeg -probesize 32768 -analyzeduration 0 -fflags nobuffer`
+/// to stream decoded PCM samples into `SharedPcmBuffer` in real time (starting playback as soon
+/// as ~0.3s of audio arrives!) while simultaneously writing `<track_id>_yt.mp3` to `stream_cache`.
+pub async fn start_live_ytdlp_stream(
+    client: &Client,
+    track: &SpotifyTrack,
+    yt_source_id: &str,
+    proxy: &ProxyConfig,
+    cache_dir: &Path,
+    cache_limit_mb: u32,
+) -> AppResult<(Arc<SharedPcmBuffer>, String)> {
+    let ytdlp_bin = ensure_ytdlp_binary(client)
+        .await
+        .ok_or_else(|| AppError::Spotify("yt-dlp binary is missing.".to_string()))?;
+    let _ = ensure_deno_binary(client).await;
+    let ffmpeg_bin = ensure_ffmpeg_binary(client).await.ok_or_else(|| {
+        AppError::Spotify(
+            "FFmpeg is required for instant streaming. Click 'Install / Repair Audio Tools' in Settings."
+                .to_string(),
+        )
+    })?;
+
+    let _ = std::fs::create_dir_all(cache_dir);
+    let seq = YTDLP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let cache_final = cache_dir.join(format!("{}_yt.mp3", track.id));
+    let cache_tmp = cache_dir.join(format!("{}_stream_t{seq}.mp3", track.id));
+
+    let target = if yt_source_id.is_empty() {
+        format!(
+            "ytsearch1:{} - {} official audio",
+            track.artists.join(" "),
+            track.name
+        )
+    } else {
+        format!("https://www.youtube.com/watch?v={yt_source_id}")
     };
 
-    let mut best: Option<(u64, String, String)> = None;
-    for fmt in formats {
-        let mime = fmt.get("mimeType").and_then(Value::as_str).unwrap_or("");
-        // Symphonia decodes AAC/MP4, MP3, and Ogg Vorbis, NOT WebM/Opus
-        if !mime.starts_with("audio/") || mime.contains("opus") || mime.contains("webm") {
-            continue;
-        }
-        let Some(url) = fmt.get("url").and_then(Value::as_str).filter(|u| !u.is_empty()) else {
-            continue;
-        };
-        let bitrate = fmt
-            .get("bitrate")
-            .or_else(|| fmt.get("averageBitrate"))
-            .and_then(Value::as_u64)
-            .unwrap_or(128_000);
-        let dist = bitrate.abs_diff(target_bitrate);
-        let format_bonus = if mime.contains("audio/mp4") { 0 } else { 250_000 };
-        let rank = dist + format_bonus;
-        if best.as_ref().map(|b| rank < b.0).unwrap_or(true) {
-            best = Some((rank, url.to_string(), mime.to_string()));
-        }
+    let proxy_arg = proxy.effective_cli_proxy_arg();
+    let deno_opt = find_deno_binary();
+    let (provider_label, auth_args) = build_ytdlp_auth_args();
+
+    let mut yt_cmd = Command::new(&ytdlp_bin);
+    apply_no_window(&mut yt_cmd);
+    yt_cmd.env("PYTHONIOENCODING", "utf-8");
+    yt_cmd.env("PYTHONUTF8", "1");
+    apply_proxy_env(&mut yt_cmd, &proxy_arg);
+    yt_cmd.args([
+        "-f",
+        "bestaudio[ext=webm]/bestaudio[acodec=opus]/bestaudio[ext=m4a]/bestaudio",
+        "--no-playlist",
+        "--no-warnings",
+        "--no-check-certificates",
+        "--no-cache-dir",
+        "--buffer-size",
+        "16K",
+        "--socket-timeout",
+        "12",
+        "--retries",
+        "2",
+        "-o",
+        "-",
+    ]);
+    if let Some(ref deno) = deno_opt {
+        yt_cmd.args(["--js-runtimes", &format!("deno:{}", deno.display())]);
     }
-    best.map(|(_, u, m)| (u, m))
+    if let Some(ref p) = proxy_arg {
+        yt_cmd.args(["--proxy", p]);
+    }
+    for arg in &auth_args {
+        yt_cmd.arg(arg);
+    }
+    yt_cmd.arg(&target);
+    yt_cmd.stdin(Stdio::null());
+    yt_cmd.stdout(Stdio::piped());
+    yt_cmd.stderr(Stdio::piped());
+
+    let mut yt_child = yt_cmd
+        .spawn()
+        .map_err(|e| AppError::Spotify(format!("Failed to launch yt-dlp: {e}")))?;
+    let yt_stdout = yt_child
+        .stdout
+        .take()
+        .ok_or_else(|| AppError::Spotify("Failed to open yt-dlp stdout pipe".to_string()))?;
+    let yt_stderr = yt_child.stderr.take();
+
+    let sr_str = STREAM_SAMPLE_RATE.to_string();
+    let ch_str = STREAM_CHANNELS.to_string();
+    let mut ff_cmd = Command::new(&ffmpeg_bin);
+    apply_no_window(&mut ff_cmd);
+    ff_cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-fflags",
+        "nobuffer",
+        "-flags",
+        "low_delay",
+        "-probesize",
+        "32768",
+        "-analyzeduration",
+        "0",
+        "-i",
+        "pipe:0",
+        "-vn",
+        "-f",
+        "s16le",
+        "-ac",
+        &ch_str,
+        "-ar",
+        &sr_str,
+        "pipe:1",
+        "-y",
+        "-vn",
+        "-c:a",
+        "libmp3lame",
+        "-q:a",
+        "3",
+    ]);
+    ff_cmd.arg(&cache_tmp);
+    ff_cmd.stdin(Stdio::from(yt_stdout));
+    ff_cmd.stdout(Stdio::piped());
+    ff_cmd.stderr(Stdio::piped());
+
+    let mut ff_child = match ff_cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = yt_child.kill();
+            let _ = yt_child.wait();
+            return Err(AppError::Spotify(format!("Failed to launch FFmpeg: {e}")));
+        }
+    };
+    let mut ff_stdout = ff_child
+        .stdout
+        .take()
+        .ok_or_else(|| AppError::Spotify("Failed to open FFmpeg stdout pipe".to_string()))?;
+    let ff_stderr = ff_child.stderr.take();
+
+    let pcm_buf = SharedPcmBuffer::new(vec![yt_child, ff_child]);
+
+    // Drain yt-dlp + ffmpeg stderr asynchronously so OS pipe buffers never block
+    let err_log = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    if let Some(se) = yt_stderr {
+        let log_clone = Arc::clone(&err_log);
+        thread::spawn(move || {
+            for line in BufReader::new(se).lines().map_while(Result::ok) {
+                let t = line.trim().to_string();
+                if !t.is_empty() {
+                    if let Ok(mut g) = log_clone.lock() {
+                        if g.len() < 25 {
+                            g.push(t);
+                        }
+                    }
+                }
+            }
+        });
+    }
+    if let Some(se) = ff_stderr {
+        let log_clone = Arc::clone(&err_log);
+        thread::spawn(move || {
+            for line in BufReader::new(se).lines().map_while(Result::ok) {
+                let t = line.trim().to_string();
+                if !t.is_empty() {
+                    if let Ok(mut g) = log_clone.lock() {
+                        if g.len() < 25 {
+                            g.push(format!("ffmpeg: {t}"));
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    // Background PCM pipe reader + automatic cache finalizer
+    let buf_writer = Arc::clone(&pcm_buf);
+    let err_reader = Arc::clone(&err_log);
+    let cache_dir_owned = cache_dir.to_path_buf();
+    let target_for_log = target.clone();
+    thread::spawn(move || {
+        let mut raw = [0u8; 16_384];
+        let mut carry: Option<u8> = None;
+        let mut total_pcm_bytes: usize = 0;
+
+        loop {
+            match ff_stdout.read(&mut raw) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let mut aligned: Vec<u8> = Vec::with_capacity(n + 1);
+                    if let Some(prev) = carry.take() {
+                        aligned.push(prev);
+                    }
+                    aligned.extend_from_slice(&raw[..n]);
+                    if aligned.len() % 2 == 1 {
+                        carry = aligned.pop();
+                    }
+                    if !aligned.is_empty() {
+                        total_pcm_bytes += aligned.len();
+                        if !buf_writer.push_s16le_bytes(&aligned) {
+                            break;
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+
+        let aborted = buf_writer.is_aborted();
+        let err_msg = if total_pcm_bytes == 0 && !aborted {
+            let joined = err_reader
+                .lock()
+                .map(|g| g.join(" || "))
+                .unwrap_or_default();
+            append_diag_log(&format!(
+                "live stream failed (target={}): {}",
+                target_for_log, joined
+            ));
+            if joined.contains("not a bot") || joined.contains("Sign in to confirm") {
+                Some("YouTube rejected cookies/IP (refresh youtube_cookies.txt in Incognito)".to_string())
+            } else if joined.is_empty() {
+                Some("Stream closed before sending audio (check V2Ray proxy)".to_string())
+            } else {
+                Some(joined.chars().take(140).collect())
+            }
+        } else {
+            None
+        };
+
+        buf_writer.finish(err_msg);
+
+        // Finalize simultaneous MP3 cache file if full stream completed without user aborting
+        if !aborted && total_pcm_bytes > 44_100 && is_valid_audio_file(&cache_tmp) {
+            let _ = std::fs::remove_file(&cache_final);
+            if std::fs::rename(&cache_tmp, &cache_final).is_ok() {
+                let _ = enforce_dir_size_limit(
+                    &cache_dir_owned,
+                    cache_limit_mb,
+                    Some(cache_final.as_path()),
+                );
+            } else {
+                let _ = std::fs::remove_file(&cache_tmp);
+            }
+        } else {
+            let _ = std::fs::remove_file(&cache_tmp);
+        }
+    });
+
+    // Wait only until ~0.28 seconds of PCM samples (~25,000 samples) arrive — then start playing immediately!
+    let prebuffer_buf = Arc::clone(&pcm_buf);
+    let prebuffer_res = tokio::task::spawn_blocking(move || {
+        prebuffer_buf.wait_for_prebuffer(24_696, Duration::from_secs(32))
+    })
+    .await
+    .map_err(|e| AppError::Spotify(format!("Stream task error: {e}")))?;
+
+    if let Err(msg) = prebuffer_res {
+        pcm_buf.abort_and_kill();
+        return Err(AppError::Spotify(format!("Live stream failed: {msg}")));
+    }
+
+    Ok((pcm_buf, format!("{provider_label} · {}", track.name)))
 }
 
-async fn try_innertube_engine(
+// ---------- Single Fast File Downloader (Offline Downloads & Next-Track Pre-Cache) ----------
+
+/// Download and mux a single track directly to disk using the single fast `yt-dlp + FFmpeg` engine
+/// (used for Offline Downloads and silent background Next-Track Pre-Caching).
+#[allow(clippy::too_many_arguments)]
+pub async fn download_verified_audio_to_dir(
     client: &Client,
-    source_id: &str,
-    title: &str,
-    quality: &AudioQuality,
+    track: &SpotifyTrack,
+    yt_source_id: &str,
+    _yt_title: &str,
+    _quality: &AudioQuality,
+    proxy: &ProxyConfig,
     dest_dir: &Path,
     file_prefix: &str,
-) -> Result<(ResolvedStream, PathBuf, u64), String> {
-    if source_id.is_empty() {
-        return Err("no video id".to_string());
-    }
-    let visitor = fetch_anonymous_visitor_data(client).await;
-    let mut last_status = "no response".to_string();
+) -> AppResult<(ResolvedStream, PathBuf, u64)> {
+    let ytdlp_bin = ensure_ytdlp_binary(client)
+        .await
+        .ok_or_else(|| AppError::Spotify("yt-dlp binary is missing.".to_string()))?;
+    let _ = ensure_deno_binary(client).await;
+    let ffmpeg_bin = ensure_ffmpeg_binary(client).await.ok_or_else(|| {
+        AppError::Spotify(
+            "FFmpeg is missing. Click 'Install / Repair Audio Tools' in Settings.".to_string(),
+        )
+    })?;
 
-    let clients = [
-        (
-            "ANDROID_VR",
-            "28",
-            "1.65.10",
-            "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
-            serde_json::json!({
-                "context": {
-                    "client": {
-                        "clientName": "ANDROID_VR",
-                        "clientVersion": "1.65.10",
-                        "deviceMake": "Oculus",
-                        "deviceModel": "Quest 3",
-                        "androidSdkVersion": 32,
-                        "osName": "Android",
-                        "osVersion": "12L",
-                        "hl": "en",
-                        "gl": "US"
-                    }
-                },
-                "videoId": source_id,
-                "contentCheckOk": true,
-                "racyCheckOk": true
-            }),
-        ),
-        (
-            "IOS",
-            "5",
-            "21.26.4",
-            "com.google.ios.youtube/21.26.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
-            serde_json::json!({
-                "context": {
-                    "client": {
-                        "clientName": "IOS",
-                        "clientVersion": "21.26.4",
-                        "deviceMake": "Apple",
-                        "deviceModel": "iPhone16,2",
-                        "osName": "iPhone",
-                        "osVersion": "18.3.2.22D82",
-                        "hl": "en",
-                        "gl": "US"
-                    }
-                },
-                "videoId": source_id,
-                "contentCheckOk": true,
-                "racyCheckOk": true
-            }),
-        ),
-        (
-            "ANDROID",
-            "3",
-            "21.26.364",
-            "com.google.android.youtube/21.26.364 (Linux; U; Android 15; en_US; Pixel 9 Pro Build/AP3A.241105.008) gzip",
-            serde_json::json!({
-                "context": {
-                    "client": {
-                        "clientName": "ANDROID",
-                        "clientVersion": "21.26.364",
-                        "deviceMake": "Google",
-                        "deviceModel": "Pixel 9 Pro",
-                        "androidSdkVersion": 35,
-                        "osName": "Android",
-                        "osVersion": "15",
-                        "hl": "en",
-                        "gl": "US"
-                    }
-                },
-                "videoId": source_id,
-                "contentCheckOk": true,
-                "racyCheckOk": true
-            }),
-        ),
-    ];
-
-    let endpoints = [
-        "https://music.youtube.com/youtubei/v1/player?prettyPrint=false",
-        "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
-    ];
-
-    for (name, client_num, client_ver, ua, mut payload) in clients {
-        if let Some(ref vis) = visitor {
-            payload["context"]["client"]["visitorData"] = Value::String(vis.clone());
-        }
-        for endpoint in endpoints {
-            let mut req = client
-                .post(endpoint)
-                .timeout(Duration::from_secs(10))
-                .header("User-Agent", ua)
-                .header("X-YouTube-Client-Name", client_num)
-                .header("X-YouTube-Client-Version", client_ver)
-                .header("Content-Type", "application/json")
-                .json(&payload);
-
-            if let Some(ref vis) = visitor {
-                req = req.header("X-Goog-Visitor-Id", vis);
-            }
-
-            match req.send().await {
-                Ok(resp) if resp.status().is_success() => {
-                    if let Ok(json) = resp.json::<Value>().await {
-                        if let Some((url, mime)) = pick_best_innertube_audio(&json, quality) {
-                            let stream = ResolvedStream {
-                                url,
-                                provider: format!("youtube ({name})"),
-                                source_id: source_id.to_string(),
-                                title: title.to_string(),
-                                mime_type: mime.clone(),
-                                user_agent: Some(ua.to_string()),
-                            };
-                            let ext = mime_to_ext(&mime);
-                            let dest = dest_dir.join(format!("{file_prefix}_yt_{source_id}.{ext}"));
-                            match stream_url_to_verified_file(client, &stream, &dest).await {
-                                Ok(size) => {
-                                    if is_decodable(&dest) {
-                                        return Ok((stream, dest, size));
-                                    }
-                                    let _ = std::fs::remove_file(&dest);
-                                    last_status = format!("{name}:undecodable container");
-                                    continue;
-                                }
-                                Err(e) => {
-                                    last_status = format!("{name}:cdn {e}");
-                                    continue;
-                                }
-                            }
-                        }
-                        let play_status = json
-                            .pointer("/playabilityStatus/status")
-                            .and_then(Value::as_str)
-                            .unwrap_or("NO_FORMATS");
-                        last_status = format!("{name}:{play_status}");
-                        break;
-                    }
-                }
-                Ok(resp) => {
-                    last_status = format!("{name}:HTTP {}", resp.status().as_u16());
-                }
-                Err(e) => {
-                    last_status = format!("{name}:{e}");
-                }
-            }
-        }
-    }
-
-    Err(last_status)
-}
-
-/// Transcode an undecodable container (such as WebM/Opus, Ogg/Opus, or raw DASH/HLS M4A) into standard MP3 using FFmpeg.
-fn transcode_to_mp3_with_ffmpeg(ffmpeg_bin: &Path, input_path: &Path, output_mp3: &Path) -> bool {
-    let _ = std::fs::remove_file(output_mp3);
-    let mut cmd = Command::new(ffmpeg_bin);
-    apply_no_window(&mut cmd);
-    cmd.args(["-y", "-v", "error", "-i"])
-        .arg(input_path)
-        .args(["-vn", "-acodec", "libmp3lame", "-q:a", "2"])
-        .arg(output_mp3);
-    if cmd.output().map(|o| o.status.success()).unwrap_or(false)
-        && is_valid_audio_file(output_mp3)
-        && is_decodable(output_mp3)
-    {
-        return true;
-    }
-    let _ = std::fs::remove_file(output_mp3);
-    false
-}
-
-/// Run `yt-dlp` into a unique temp file with `%(ext)s`, verify both magic bytes AND `rodio` decodability
-/// (auto-remuxing/transcoding via `ffmpeg` when available), and return `(final_path, mime_type, size_bytes)`.
-#[allow(clippy::too_many_arguments)]
-async fn run_ytdlp_to_file(
-    bin: PathBuf,
-    vid_or_search: String,
-    dest_dir: PathBuf,
-    final_stem: String,
-    is_soundcloud: bool,
-    proxy_arg: Option<String>,
-    use_remote_ejs: bool,
-    extra_args: Vec<String>,
-) -> Result<(PathBuf, String, u64), String> {
+    let _ = std::fs::create_dir_all(dest_dir);
     let seq = YTDLP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let temp_prefix = format!("{final_stem}_ytdlp_t{seq}");
+    let temp_prefix = format!("{file_prefix}_ytdlp_t{seq}");
     let out_tmpl = dest_dir
         .join(format!("{temp_prefix}.%(ext)s"))
         .to_string_lossy()
         .to_string();
 
+    let target = if yt_source_id.is_empty() {
+        format!(
+            "ytsearch1:{} - {} official audio",
+            track.artists.join(" "),
+            track.name
+        )
+    } else {
+        format!("https://www.youtube.com/watch?v={yt_source_id}")
+    };
+
+    let proxy_arg = proxy.effective_cli_proxy_arg();
     let deno_opt = find_deno_binary();
-    let ffmpeg_opt = find_ffmpeg_binary();
-    let ffmpeg_for_cmd = ffmpeg_opt.clone();
-    let proxy_clone = proxy_arg.clone();
-    let target_clone = vid_or_search.clone();
+    let (_, auth_args) = build_ytdlp_auth_args();
+    let target_for_cmd = target.clone();
 
     let out = tokio::task::spawn_blocking(move || {
-        let mut cmd = Command::new(bin);
+        let mut cmd = Command::new(ytdlp_bin);
         apply_no_window(&mut cmd);
         cmd.env("PYTHONIOENCODING", "utf-8");
         cmd.env("PYTHONUTF8", "1");
-        apply_proxy_env(&mut cmd, &proxy_clone);
-
-        let fmt_selector = match (is_soundcloud, ffmpeg_for_cmd.is_some()) {
-            (true, true) => "http_mp3_128/hls_mp3_128/bestaudio/best",
-            (true, false) => "http_mp3_128/hls_mp3_128/bestaudio[acodec=mp3]/bestaudio[ext=mp3]",
-            (false, true) => "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio[acodec=mp3]/bestaudio/best",
-            (false, false) => {
-                "bestaudio[acodec^=mp4a][protocol^=http]/bestaudio[acodec=mp3]/bestaudio[acodec=vorbis]/bestaudio[ext=m4a]"
-            }
-        };
-
+        apply_proxy_env(&mut cmd, &proxy_arg);
         cmd.args([
             "-f",
-            fmt_selector,
+            "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio",
+            "--concurrent-fragments",
+            "4",
+            "-x",
+            "--audio-format",
+            "mp3",
+            "--audio-quality",
+            "2",
             "-o",
             &out_tmpl,
             "--no-playlist",
+            "--no-warnings",
             "--no-part",
             "--no-check-certificates",
+            "--no-cache-dir",
             "--socket-timeout",
             "15",
             "--retries",
             "2",
-            "--fragment-retries",
-            "2",
-            "-v",
         ]);
-
-        if let Some(ref ff) = ffmpeg_for_cmd {
-            cmd.arg("--ffmpeg-location").arg(ff);
-            cmd.args(["--fixup", "detect_or_warn"]);
-        }
+        cmd.arg("--ffmpeg-location").arg(&ffmpeg_bin);
         if let Some(ref deno) = deno_opt {
             cmd.args(["--js-runtimes", &format!("deno:{}", deno.display())]);
-            if use_remote_ejs {
-                cmd.args(["--remote-components", "ejs:github"]);
-            }
         }
-        if let Some(ref p) = proxy_clone {
+        if let Some(ref p) = proxy_arg {
             cmd.args(["--proxy", p]);
         }
-        for a in extra_args {
+        for a in auth_args {
             cmd.arg(a);
         }
-        cmd.arg(target_clone);
+        cmd.arg(target_for_cmd);
         cmd.output()
     })
     .await
-    .map_err(|e| format!("task err: {e}"))?
-    .map_err(|e| format!("exec err: {e}"))?;
+    .map_err(|e| AppError::Spotify(format!("Download task error: {e}")))?
+    .map_err(|e| AppError::Spotify(format!("yt-dlp execution error: {e}")))?;
 
-    // Locate any file produced for `temp_prefix.*`
-    let mut produced_files: Vec<PathBuf> = std::fs::read_dir(&dest_dir)
+    let produced: Vec<PathBuf> = std::fs::read_dir(dest_dir)
         .ok()
         .into_iter()
         .flatten()
@@ -2183,533 +1420,69 @@ async fn run_ytdlp_to_file(
                     .unwrap_or(false)
         })
         .collect();
-    produced_files.sort();
-    let produced = produced_files.first().cloned();
 
     if out.status.success() {
-        if let Some(ref prod_path) = produced {
-            let ext = prod_path
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("m4a")
-                .to_ascii_lowercase();
-
-            // Path A: Directly decodable by rodio/symphonia (zero CPU re-encoding!)
+        if let Some(prod_path) = produced.first() {
             if is_valid_audio_file(prod_path) && is_decodable(prod_path) {
                 let size = std::fs::metadata(prod_path).map(|m| m.len()).unwrap_or(0);
-                let final_path = dest_dir.join(format!("{final_stem}.{ext}"));
+                let final_path = dest_dir.join(format!("{file_prefix}_yt.mp3"));
                 let _ = std::fs::remove_file(&final_path);
-                std::fs::rename(prod_path, &final_path).map_err(|e| format!("rename err: {e}"))?;
-                for extra in produced_files.iter().skip(1) {
+                std::fs::rename(prod_path, &final_path)
+                    .map_err(|e| AppError::Spotify(format!("File move error: {e}")))?;
+                for extra in produced.iter().skip(1) {
                     let _ = std::fs::remove_file(extra);
                 }
-                return Ok((final_path, ext_to_mime(&ext).to_string(), size));
-            }
-
-            // Path B: File downloaded (e.g. WebM/Opus 251, Ogg/Opus, or DASH M4A) — transcode to standard MP3 via FFmpeg!
-            if let Some(ref ff) = ffmpeg_opt {
-                let converted_tmp = dest_dir.join(format!("{temp_prefix}_conv.mp3"));
-                let ff_clone = ff.clone();
-                let in_clone = prod_path.clone();
-                let out_clone = converted_tmp.clone();
-                let transcoded = tokio::task::spawn_blocking(move || {
-                    transcode_to_mp3_with_ffmpeg(&ff_clone, &in_clone, &out_clone)
-                })
-                .await
-                .unwrap_or(false);
-
-                if transcoded {
-                    let size = std::fs::metadata(&converted_tmp).map(|m| m.len()).unwrap_or(0);
-                    let final_path = dest_dir.join(format!("{final_stem}.mp3"));
-                    let _ = std::fs::remove_file(&final_path);
-                    for p in &produced_files {
-                        let _ = std::fs::remove_file(p);
-                    }
-                    std::fs::rename(&converted_tmp, &final_path)
-                        .map_err(|e| format!("rename err: {e}"))?;
-                    return Ok((final_path, "audio/mpeg".to_string(), size));
-                }
-                let _ = std::fs::remove_file(&converted_tmp);
-            }
-        }
-    }
-
-    // Gather complete diagnostic details (file size, magic hex bytes, exit code, and stderr tail)
-    let file_diag = match produced.as_ref() {
-        None => "no_output_file".to_string(),
-        Some(p) => {
-            let sz = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
-            let mut head = [0u8; 24];
-            let n = File::open(p).and_then(|mut f| f.read(&mut head)).unwrap_or(0);
-            let hex: String = head[..n].iter().map(|b| format!("{b:02x}")).collect();
-            format!(
-                "file={} ({}B, magic={})",
-                p.file_name().and_then(|s| s.to_str()).unwrap_or("?"),
-                sz,
-                hex
-            )
-        }
-    };
-    for p in &produced_files {
-        let _ = std::fs::remove_file(p);
-    }
-
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let tail_lines: Vec<&str> = stderr
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .rev()
-        .take(18)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
-    append_diag_log(&format!(
-        "yt-dlp attempt failed (target={}, code={:?}, {}, ffmpeg={}): {}",
-        vid_or_search,
-        out.status.code(),
-        file_diag,
-        ffmpeg_opt.is_some(),
-        tail_lines.join(" || ")
-    ));
-
-    if stderr.contains("writing DASH m4a") && ffmpeg_opt.is_none() {
-        return Err(
-            "DASH m4a container requires FFmpeg (click 'Install / Repair Audio Tools' in Settings)"
-                .to_string(),
-        );
-    }
-    if stderr.contains("Requested format is not available") {
-        return Err(
-            "no compatible audio format returned by YouTube for this client/cookie".to_string(),
-        );
-    }
-    if stderr.contains("not a bot") || stderr.contains("Sign in to confirm") {
-        return Err("YouTube bot check triggered for this IP/cookie".to_string());
-    }
-    if stderr.contains("Video unavailable") {
-        return Err("video unavailable on this client/region".to_string());
-    }
-    let err_line = stderr
-        .lines()
-        .rev()
-        .find(|l| l.contains("ERROR:") || l.contains("Error"))
-        .or_else(|| stderr.lines().rev().find(|l| !l.trim().is_empty()))
-        .unwrap_or("yt-dlp failed")
-        .trim();
-    Err(format!(
-        "{} ({})",
-        err_line.chars().take(110).collect::<String>(),
-        file_diag
-    ))
-}
-
-async fn try_ytdlp_youtube_only(
-    client: &Client,
-    source_id: &str,
-    track: &SpotifyTrack,
-    proxy: &ProxyConfig,
-    dest_dir: &Path,
-    file_prefix: &str,
-    mode_filter: Option<bool>,
-) -> Result<(ResolvedStream, PathBuf, u64), String> {
-    let Some(bin) = ensure_ytdlp_binary(client).await else {
-        return Err("yt-dlp unavailable".to_string());
-    };
-    spawn_background_tool_fetches(client);
-
-    let proxy_arg = proxy.effective_cli_proxy_arg();
-    let target = if source_id.is_empty() {
-        format!("ytsearch1:{} {}", track.artists.join(" "), track.name)
-    } else {
-        format!("https://www.youtube.com/watch?v={source_id}")
-    };
-
-    let (cookie_file_opt, _) = prepare_and_inspect_youtube_cookies();
-    let browser_cookie = std::fs::read_to_string(app_data_dir().join("youtube_browser.txt"))
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-
-    // Build non-exclusive ordered attempts:
-    // 1) Cookie-compatible non-SABR clients (`web_creator,tv,mweb`) if cookies exist
-    // 2) Cookie-free mobile/VR clients (`android_vr,ios,tv_simply`) — never blocked by expired cookies or missing PO tokens!
-    // 3) Default yt-dlp with cookies + remote EJS fallback
-    let mut attempts: Vec<(&str, bool, bool, Vec<String>)> = Vec::new();
-
-    if let Some(ref cpath) = cookie_file_opt {
-        let cstr = cpath.to_string_lossy().to_string();
-        attempts.push((
-            "yt-dlp (cookies · web_creator/tv)",
-            true,
-            false,
-            vec![
-                "--cookies".to_string(),
-                cstr.clone(),
-                "--extractor-args".to_string(),
-                "youtube:player_client=web_creator,tv,mweb".to_string(),
-            ],
-        ));
-        attempts.push((
-            "yt-dlp (no-cookie · android_vr/ios)",
-            false,
-            false,
-            vec![
-                "--extractor-args".to_string(),
-                "youtube:player_client=android_vr,ios,tv_simply".to_string(),
-            ],
-        ));
-        attempts.push((
-            "yt-dlp (cookies · default+ejs)",
-            true,
-            true,
-            vec!["--cookies".to_string(), cstr],
-        ));
-    } else if let Some(browser) = browser_cookie {
-        attempts.push((
-            "yt-dlp (browser cookies)",
-            true,
-            false,
-            vec![
-                "--cookies-from-browser".to_string(),
-                browser,
-                "--extractor-args".to_string(),
-                "youtube:player_client=web_creator,tv,mweb".to_string(),
-            ],
-        ));
-        attempts.push((
-            "yt-dlp (no-cookie · android_vr/ios)",
-            false,
-            false,
-            vec![
-                "--extractor-args".to_string(),
-                "youtube:player_client=android_vr,ios,tv_simply".to_string(),
-            ],
-        ));
-    } else {
-        attempts.push((
-            "yt-dlp (android_vr/ios)",
-            false,
-            false,
-            vec![
-                "--extractor-args".to_string(),
-                "youtube:player_client=android_vr,ios,tv_simply".to_string(),
-            ],
-        ));
-        attempts.push((
-            "yt-dlp (tv/mweb+ejs)",
-            false,
-            true,
-            vec![
-                "--extractor-args".to_string(),
-                "youtube:player_client=tv,mweb".to_string(),
-            ],
-        ));
-    }
-
-    let mut errors = Vec::new();
-    for (label, uses_cookies, use_remote_ejs, extra) in attempts {
-        if let Some(want_cookies) = mode_filter {
-            if uses_cookies != want_cookies {
-                continue;
-            }
-        }
-        match run_ytdlp_to_file(
-            bin.clone(),
-            target.clone(),
-            dest_dir.to_path_buf(),
-            format!("{file_prefix}_yt"),
-            false,
-            proxy_arg.clone(),
-            use_remote_ejs,
-            extra,
-        )
-        .await
-        {
-            Ok((final_path, mime_type, size)) => {
                 return Ok((
                     ResolvedStream {
                         url: String::new(),
-                        provider: label.to_string(),
-                        source_id: source_id.to_string(),
+                        provider: "yt-dlp".to_string(),
+                        source_id: yt_source_id.to_string(),
                         title: track.name.clone(),
-                        mime_type,
+                        mime_type: "audio/mpeg".to_string(),
                         user_agent: None,
                     },
                     final_path,
                     size,
                 ));
             }
-            Err(e) => errors.push(format!("{label}: {e}")),
         }
     }
 
-    if errors.is_empty() {
-        Err("skipped (cookies not configured)".to_string())
-    } else {
-        Err(errors.join(" | "))
+    for p in &produced {
+        let _ = std::fs::remove_file(p);
     }
-}
-
-async fn try_ytdlp_soundcloud_fallback(
-    client: &Client,
-    source_id: &str,
-    track: &SpotifyTrack,
-    proxy: &ProxyConfig,
-    dest_dir: &Path,
-    file_prefix: &str,
-) -> Result<(ResolvedStream, PathBuf, u64), String> {
-    let Some(bin) = ensure_ytdlp_binary(client).await else {
-        return Err("yt-dlp unavailable".to_string());
-    };
-    let proxy_arg = proxy.effective_cli_proxy_arg();
-    let sc_target = format!("scsearch1:{} {}", track.artists.join(" "), track.name);
-    let (final_path, mime_type, size) = run_ytdlp_to_file(
-        bin,
-        sc_target,
-        dest_dir.to_path_buf(),
-        format!("{file_prefix}_ytsc"),
-        true,
-        proxy_arg,
-        false,
-        vec![],
-    )
-    .await?;
-    Ok((
-        ResolvedStream {
-            url: String::new(),
-            provider: "yt-dlp (soundcloud)".to_string(),
-            source_id: source_id.to_string(),
-            title: track.name.clone(),
-            mime_type,
-            user_agent: None,
-        },
-        final_path,
-        size,
-    ))
-}
-
-async fn try_piped_engine(
-    client: &Client,
-    source_id: &str,
-    title: &str,
-    quality: &AudioQuality,
-    dest_dir: &Path,
-    file_prefix: &str,
-) -> Result<(ResolvedStream, PathBuf, u64), String> {
-    if source_id.is_empty() {
-        return Err("no video id".to_string());
-    }
-    let mut last_err = "unreachable".to_string();
-    for base in PIPED_INSTANCES {
-        let url = format!("{base}/streams/{source_id}");
-        if let Ok(resp) = client.get(&url).timeout(Duration::from_secs(7)).send().await {
-            if resp.status().is_success() {
-                if let Ok(json) = resp.json::<Value>().await {
-                    if let Some((stream_url, mime)) = pick_best_piped_audio(&json, quality) {
-                        let stream = ResolvedStream {
-                            url: stream_url,
-                            provider: "piped".to_string(),
-                            source_id: source_id.to_string(),
-                            title: title.to_string(),
-                            mime_type: mime.clone(),
-                            user_agent: None,
-                        };
-                        let ext = mime_to_ext(&mime);
-                        let dest = dest_dir.join(format!("{file_prefix}_piped_{source_id}.{ext}"));
-                        match stream_url_to_verified_file(client, &stream, &dest).await {
-                            Ok(size) => return Ok((stream, dest, size)),
-                            Err(e) => last_err = format!("cdn {e}"),
-                        }
-                    }
-                }
-            } else {
-                last_err = format!("HTTP {}", resp.status().as_u16());
-            }
-        }
-    }
-    Err(last_err)
-}
-
-/// Unified multi-engine streaming failover resolver.
-/// Every engine result is verified with `check_playable` (`rodio::Decoder`) before returning,
-/// so an undecodable container on one engine cleanly falls through to the next engine.
-#[allow(clippy::too_many_arguments)]
-pub async fn download_verified_audio_to_dir(
-    client: &Client,
-    track: &SpotifyTrack,
-    yt_source_id: &str,
-    yt_title: &str,
-    quality: &AudioQuality,
-    proxy: &ProxyConfig,
-    dest_dir: &Path,
-    file_prefix: &str,
-) -> AppResult<(ResolvedStream, PathBuf, u64)> {
-    let _ = std::fs::create_dir_all(dest_dir);
-    let mut errors: Vec<String> = Vec::new();
-
-    // 1. Primary: yt-dlp YouTube (tries cookie-compatible non-SABR clients -> cookie-free Android VR/iOS -> default+EJS)
-    match with_budget(
-        85,
-        try_ytdlp_youtube_only(client, yt_source_id, track, proxy, dest_dir, file_prefix, None),
-    )
-    .await
-    .and_then(check_playable)
-    {
-        Ok(res) => return Ok(res),
-        Err(e) => errors.push(format!("yt-dlp: {e}")),
-    }
-
-    // 2. Direct YouTube InnerTube (ANDROID_VR / IOS AAC/M4A — fast pure-Rust fallback)
-    if !yt_source_id.is_empty() {
-        match with_budget(
-            15,
-            try_innertube_engine(client, yt_source_id, yt_title, quality, dest_dir, file_prefix),
-        )
-        .await
-        .and_then(check_playable)
-        {
-            Ok(res) => return Ok(res),
-            Err(e) => errors.push(format!("InnerTube: {e}")),
-        }
-    }
-
-    // 3. Direct SoundCloud v2 API (progressive & HLS MP3 with duration/artist match verification — immune to YouTube bot checks)
-    match with_budget(
-        25,
-        try_soundcloud_engine(client, track, dest_dir, file_prefix),
-    )
-    .await
-    .and_then(check_playable)
-    {
-        Ok(res) => return Ok(res),
-        Err(e) => errors.push(format!("SoundCloud: {e}")),
-    }
-
-    // 4. HiFi-API manifest mirrors (direct CDN AAC/FLAC, zero YouTube)
-    match with_budget(
-        18,
-        try_hifi_engine(client, track, quality, dest_dir, file_prefix),
-    )
-    .await
-    .and_then(check_playable)
-    {
-        Ok(res) => return Ok(res),
-        Err(e) => errors.push(format!("HiFi: {e}")),
-    }
-
-    // 5. Official JioSaavn Direct API (320kbps AAC/M4A, zero YouTube)
-    match with_budget(
-        15,
-        try_jiosaavn_engine(client, track, quality, dest_dir, file_prefix),
-    )
-    .await
-    .and_then(check_playable)
-    {
-        Ok(res) => return Ok(res),
-        Err(e) => errors.push(format!("JioSaavn: {e}")),
-    }
-
-    // 6. yt-dlp SoundCloud MP3 fallback (`http_mp3_128`/`hls_mp3_128`)
-    match with_budget(
-        35,
-        try_ytdlp_soundcloud_fallback(client, yt_source_id, track, proxy, dest_dir, file_prefix),
-    )
-    .await
-    .and_then(check_playable)
-    {
-        Ok(res) => return Ok(res),
-        Err(e) => errors.push(format!("yt-dlp-sc: {e}")),
-    }
-
-    // 7. Piped API fallback
-    if !yt_source_id.is_empty() {
-        match with_budget(
-            12,
-            try_piped_engine(client, yt_source_id, yt_title, quality, dest_dir, file_prefix),
-        )
-        .await
-        .and_then(check_playable)
-        {
-            Ok(res) => return Ok(res),
-            Err(e) => errors.push(format!("Piped: {e}")),
-        }
-    }
-
-    let summary = errors.join(" || ");
-    append_diag_log(&format!("All engines failed for '{}': {}", track.name, summary));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    append_diag_log(&format!("download failed ({target}): {}", stderr.trim()));
     Err(AppError::Spotify(format!(
-        "Playback failed across all sources ({}). Open Settings -> Audio Sources Diagnostics to inspect & repair.",
-        errors.into_iter().take(3).collect::<Vec<_>>().join(" | ")
+        "Download failed: {}",
+        stderr
+            .lines()
+            .last()
+            .unwrap_or("yt-dlp failed")
+            .chars()
+            .take(120)
+            .collect::<String>()
     )))
 }
 
-/// True when the audio decoder can open the file. The decoder can panic on some containers, so the call is isolated.
-pub fn is_decodable(path: &Path) -> bool {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let Ok(file) = File::open(path) else {
-            return false;
-        };
-        rodio::Decoder::new(std::io::BufReader::new(file)).is_ok()
-    }))
-    .unwrap_or(false)
-}
+// ---------- Diagnostics & Tool Repair ----------
 
 fn append_diag_log(line: &str) {
     let path = app_data_dir().join("crash.log");
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
         let _ = writeln!(
             f,
             "[{}] {}",
             chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
             line
         );
-    }
-}
-
-/// Rejects files the player cannot open, so the next engine gets a chance.
-/// The bad file is kept in bad_audio and its first bytes are logged to find out what it was.
-fn check_playable(
-    res: (ResolvedStream, PathBuf, u64),
-) -> Result<(ResolvedStream, PathBuf, u64), String> {
-    let (stream, path, size) = res;
-    if is_decodable(&path) {
-        return Ok((stream, path, size));
-    }
-    let mut head = [0u8; 48];
-    let n = File::open(&path)
-        .and_then(|mut f| f.read(&mut head))
-        .unwrap_or(0);
-    let hex: String = head[..n].iter().map(|b| format!("{b:02x}")).collect();
-    append_diag_log(&format!(
-        "undecodable audio from {} ({}, {} bytes) head={}",
-        stream.provider, stream.mime_type, size, hex
-    ));
-    let bad_dir = app_data_dir().join("bad_audio");
-    let _ = std::fs::create_dir_all(&bad_dir);
-    if let Some(name) = path.file_name() {
-        if std::fs::rename(&path, bad_dir.join(name)).is_err() {
-            let _ = std::fs::remove_file(&path);
-        }
-    }
-    Err(format!(
-        "{} returned a file the player cannot decode",
-        stream.provider
-    ))
-}
-
-/// Hard time limit for one engine so a dead host can never block playback for a long time.
-async fn with_budget<T>(
-    secs: u64,
-    fut: impl std::future::Future<Output = Result<T, String>>,
-) -> Result<T, String> {
-    match tokio::time::timeout(Duration::from_secs(secs), fut).await {
-        Ok(result) => result,
-        Err(_) => Err(format!("timed out after {secs}s")),
     }
 }
 
@@ -2720,7 +1493,11 @@ fn describe_binary(opt: Option<PathBuf>) -> (bool, String) {
             if let Ok(meta) = std::fs::metadata(&p) {
                 (
                     true,
-                    format!("Ready ({:.1} MB · {})", meta.len() as f64 / 1_048_576.0, p.display()),
+                    format!(
+                        "Ready ({:.1} MB · {})",
+                        meta.len() as f64 / 1_048_576.0,
+                        p.display()
+                    ),
                 )
             } else {
                 (true, format!("Ready on PATH ({})", p.display()))
@@ -2752,15 +1529,16 @@ pub fn get_audio_tools_status(proxy: &ProxyConfig) -> AudioToolsStatus {
     }
 }
 
-/// Synchronously download/repair `yt-dlp`, `deno`, and `ffmpeg` over the user's configured proxy.
-pub async fn install_or_repair_audio_tools(client: &Client, proxy: &ProxyConfig) -> AudioToolsStatus {
+pub async fn install_or_repair_audio_tools(
+    client: &Client,
+    proxy: &ProxyConfig,
+) -> AudioToolsStatus {
     let _ = ensure_ytdlp_binary(client).await;
     let _ = ensure_deno_binary(client).await;
     let _ = ensure_ffmpeg_binary(client).await;
     get_audio_tools_status(proxy)
 }
 
-/// Build a sanitized, copy-pasteable diagnostic report (never includes cookie values or passwords).
 pub fn build_full_diagnostic_report(
     proxy: &ProxyConfig,
     diag_results: &[EngineDiagnostic],
@@ -2783,27 +1561,11 @@ pub fn build_full_diagnostic_report(
     out.push_str(&format!("Effective CLI Proxy: {}\n", tools.effective_proxy));
     out.push_str(&format!("yt-dlp: {}\n", tools.ytdlp_detail));
     out.push_str(&format!("Deno JS Runtime: {}\n", tools.deno_detail));
-    out.push_str(&format!("FFmpeg Remuxer: {}\n", tools.ffmpeg_detail));
+    out.push_str(&format!("FFmpeg Streamer: {}\n", tools.ffmpeg_detail));
     out.push_str(&format!("YouTube Cookies: {}\n", tools.cookies_detail));
 
-    let bad_dir = app_data_dir().join("bad_audio");
-    if let Ok(entries) = std::fs::read_dir(&bad_dir) {
-        let names: Vec<String> = entries
-            .flatten()
-            .take(10)
-            .filter_map(|e| {
-                let p = e.path();
-                let sz = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .map(|n| format!("{n} ({sz}B)"))
-            })
-            .collect();
-        out.push_str(&format!("bad_audio files: {:?}\n", names));
-    }
-
     if !diag_results.is_empty() {
-        out.push_str("\n--- Engine Test Results ---\n");
+        out.push_str("\n--- Live Stream Engine Benchmark ---\n");
         for r in diag_results {
             out.push_str(&format!(
                 "[{}] {} ({} ms): {}\n",
@@ -2817,27 +1579,34 @@ pub fn build_full_diagnostic_report(
 
     let log_path = app_data_dir().join("crash.log");
     if let Ok(log_text) = std::fs::read_to_string(&log_path) {
-        let tail: Vec<&str> = log_text.lines().rev().take(30).collect::<Vec<_>>().into_iter().rev().collect();
-        out.push_str("\n--- Last 30 Lines of crash.log ---\n");
+        let tail: Vec<&str> = log_text
+            .lines()
+            .rev()
+            .take(25)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        out.push_str("\n--- Last 25 Lines of crash.log ---\n");
         for line in tail {
             out.push_str(line);
             out.push('\n');
         }
     } else {
-        out.push_str("\n--- crash.log: (no entries yet) ---\n");
+        out.push_str("\n--- crash.log: (clean) ---\n");
     }
 
     out
 }
 
-/// P2: Test every audio engine independently with a known track and return per-engine pass/fail diagnostics.
+/// Benchmark the single real-time `yt-dlp + FFmpeg` live streaming engine (measures exact Time-to-First-Audio!).
 pub async fn run_audio_diagnostics(
     client: &Client,
     proxy: &ProxyConfig,
-    quality: &AudioQuality,
+    _quality: &AudioQuality,
 ) -> Vec<EngineDiagnostic> {
     let probe_track = SpotifyTrack {
-        id: "diag_probe".to_string(),
+        id: "diag_live_probe".to_string(),
         name: "Blinding Lights".to_string(),
         artists: vec!["The Weeknd".to_string()],
         album_name: "After Hours".to_string(),
@@ -2849,191 +1618,31 @@ pub async fn run_audio_diagnostics(
     let _ = std::fs::create_dir_all(&diag_dir);
 
     let mut results = Vec::new();
-    let yt_id = "fHI8X4OXluQ";
-    let (cookie_path, _) = prepare_and_inspect_youtube_cookies();
-
-    // 1. yt-dlp WITH cookies (if present)
-    if cookie_path.is_some() {
-        let t0 = Instant::now();
-        match with_budget(
-            45,
-            try_ytdlp_youtube_only(client, yt_id, &probe_track, proxy, &diag_dir, "d1_ck", Some(true)),
-        )
-        .await
-        .and_then(check_playable)
-        {
-            Ok((s, p, sz)) => {
-                let _ = std::fs::remove_file(p);
-                results.push(EngineDiagnostic {
-                    engine: "yt-dlp (With YouTube Cookies)".to_string(),
-                    ok: true,
-                    latency_ms: t0.elapsed().as_millis() as u64,
-                    detail: format!("OK · {} · {:.1} MB", s.mime_type, sz as f64 / 1_048_576.0),
-                });
-            }
-            Err(e) => results.push(EngineDiagnostic {
-                engine: "yt-dlp (With YouTube Cookies)".to_string(),
+    let t0 = Instant::now();
+    match start_live_ytdlp_stream(client, &probe_track, "fHI8X4OXluQ", proxy, &diag_dir, 128).await
+    {
+        Ok((buf, label)) => {
+            let ttfa_ms = t0.elapsed().as_millis() as u64;
+            buf.abort_and_kill();
+            results.push(EngineDiagnostic {
+                engine: "Live Stream Engine (yt-dlp + FFmpeg Pipe)".to_string(),
+                ok: true,
+                latency_ms: ttfa_ms,
+                detail: format!("Time-to-First-Audio: {ttfa_ms} ms ({label})"),
+            });
+        }
+        Err(e) => {
+            results.push(EngineDiagnostic {
+                engine: "Live Stream Engine (yt-dlp + FFmpeg Pipe)".to_string(),
                 ok: false,
                 latency_ms: t0.elapsed().as_millis() as u64,
-                detail: e,
-            }),
-        }
-    }
-
-    // 2. yt-dlp WITHOUT cookies (Android VR / iOS)
-    let t0 = Instant::now();
-    match with_budget(
-        45,
-        try_ytdlp_youtube_only(client, yt_id, &probe_track, proxy, &diag_dir, "d2_nc", Some(false)),
-    )
-    .await
-    .and_then(check_playable)
-    {
-        Ok((s, p, sz)) => {
-            let _ = std::fs::remove_file(p);
-            results.push(EngineDiagnostic {
-                engine: "yt-dlp (Cookie-Free Android VR / iOS)".to_string(),
-                ok: true,
-                latency_ms: t0.elapsed().as_millis() as u64,
-                detail: format!("OK · {} · {:.1} MB", s.mime_type, sz as f64 / 1_048_576.0),
+                detail: e.to_string(),
             });
         }
-        Err(e) => results.push(EngineDiagnostic {
-            engine: "yt-dlp (Cookie-Free Android VR / iOS)".to_string(),
-            ok: false,
-            latency_ms: t0.elapsed().as_millis() as u64,
-            detail: e,
-        }),
-    }
-
-    // 3. Direct YouTube InnerTube
-    let t0 = Instant::now();
-    match with_budget(
-        15,
-        try_innertube_engine(client, yt_id, "Blinding Lights", quality, &diag_dir, "d3_it"),
-    )
-    .await
-    .and_then(check_playable)
-    {
-        Ok((s, p, sz)) => {
-            let _ = std::fs::remove_file(p);
-            results.push(EngineDiagnostic {
-                engine: "YouTube InnerTube (Direct Rust)".to_string(),
-                ok: true,
-                latency_ms: t0.elapsed().as_millis() as u64,
-                detail: format!("OK · {} · {:.1} MB", s.mime_type, sz as f64 / 1_048_576.0),
-            });
-        }
-        Err(e) => results.push(EngineDiagnostic {
-            engine: "YouTube InnerTube (Direct Rust)".to_string(),
-            ok: false,
-            latency_ms: t0.elapsed().as_millis() as u64,
-            detail: e,
-        }),
-    }
-
-    // 4. SoundCloud v2 Direct
-    let t0 = Instant::now();
-    match with_budget(25, try_soundcloud_engine(client, &probe_track, &diag_dir, "d4_sc"))
-        .await
-        .and_then(check_playable)
-    {
-        Ok((s, p, sz)) => {
-            let _ = std::fs::remove_file(p);
-            results.push(EngineDiagnostic {
-                engine: "SoundCloud v2 (Direct MP3/HLS)".to_string(),
-                ok: true,
-                latency_ms: t0.elapsed().as_millis() as u64,
-                detail: format!("OK · {} · {:.1} MB", s.mime_type, sz as f64 / 1_048_576.0),
-            });
-        }
-        Err(e) => results.push(EngineDiagnostic {
-            engine: "SoundCloud v2 (Direct MP3/HLS)".to_string(),
-            ok: false,
-            latency_ms: t0.elapsed().as_millis() as u64,
-            detail: e,
-        }),
-    }
-
-    // 5. HiFi-API
-    let t0 = Instant::now();
-    match with_budget(18, try_hifi_engine(client, &probe_track, quality, &diag_dir, "d5_hf"))
-        .await
-        .and_then(check_playable)
-    {
-        Ok((s, p, sz)) => {
-            let _ = std::fs::remove_file(p);
-            results.push(EngineDiagnostic {
-                engine: "HiFi-API (Tidal/Monochrome Mirrors)".to_string(),
-                ok: true,
-                latency_ms: t0.elapsed().as_millis() as u64,
-                detail: format!("OK · {} · {:.1} MB", s.mime_type, sz as f64 / 1_048_576.0),
-            });
-        }
-        Err(e) => results.push(EngineDiagnostic {
-            engine: "HiFi-API (Tidal/Monochrome Mirrors)".to_string(),
-            ok: false,
-            latency_ms: t0.elapsed().as_millis() as u64,
-            detail: e,
-        }),
-    }
-
-    // 6. JioSaavn Direct
-    let t0 = Instant::now();
-    match with_budget(15, try_jiosaavn_engine(client, &probe_track, quality, &diag_dir, "d6_js"))
-        .await
-        .and_then(check_playable)
-    {
-        Ok((s, p, sz)) => {
-            let _ = std::fs::remove_file(p);
-            results.push(EngineDiagnostic {
-                engine: "JioSaavn (320kbps AAC/M4A)".to_string(),
-                ok: true,
-                latency_ms: t0.elapsed().as_millis() as u64,
-                detail: format!("OK · {} · {:.1} MB", s.mime_type, sz as f64 / 1_048_576.0),
-            });
-        }
-        Err(e) => results.push(EngineDiagnostic {
-            engine: "JioSaavn (320kbps AAC/M4A)".to_string(),
-            ok: false,
-            latency_ms: t0.elapsed().as_millis() as u64,
-            detail: e,
-        }),
     }
 
     let _ = std::fs::remove_dir_all(&diag_dir);
     results
-}
-
-fn pick_best_piped_audio(json: &Value, quality: &AudioQuality) -> Option<(String, String)> {
-    let streams = json.get("audioStreams")?.as_array()?;
-    let target_bitrate: u64 = match quality {
-        AudioQuality::Low => 96_000,
-        AudioQuality::Medium => 160_000,
-        AudioQuality::High | AudioQuality::Lossless => 256_000,
-    };
-
-    let mut best: Option<(u64, String, String)> = None;
-    for s in streams {
-        let url = match s.get("url").and_then(Value::as_str) {
-            Some(u) if !u.is_empty() => u,
-            _ => continue,
-        };
-        let mime = s.get("mimeType").and_then(Value::as_str).unwrap_or("");
-        let bitrate = s.get("bitrate").and_then(Value::as_u64).unwrap_or(128_000);
-        let dist = bitrate.abs_diff(target_bitrate);
-        let format_bonus = if mime.contains("mp4") || mime.contains("mpeg") {
-            0
-        } else {
-            250_000
-        };
-        let rank = dist + format_bonus;
-        if best.as_ref().map(|b| rank < b.0).unwrap_or(true) {
-            best = Some((rank, url.to_string(), mime.to_string()));
-        }
-    }
-
-    best.map(|(_, u, m)| (u, m))
 }
 
 #[cfg(test)]
@@ -3051,26 +1660,32 @@ mod tests {
     }
 
     #[test]
-    fn parses_hifi_base64_manifest_fixture() {
-        let fixture = serde_json::json!({
-            "version": "2.6",
-            "data": {
-                "trackId": 123456,
-                "manifestMimeType": "application/vnd.tidal.bts",
-                "manifest": "eyJtaW1lVHlwZSI6ImF1ZGlvL21wNCIsInVybHMiOlsiaHR0cHM6Ly9jZG4uZXhhbXBsZS5jb20vdHJhY2subTRhIl19"
-            }
-        });
-        let (url, mime) = parse_hifi_track_payload(&fixture, "HIGH").expect("manifest url");
-        assert_eq!(url, "https://cdn.example.com/track.m4a");
-        assert_eq!(mime, "audio/mp4");
-    }
-
-    #[test]
     fn scores_english_and_persian_tracks_and_rejects_wrong_duration() {
         let artists = vec!["The Weeknd".to_string()];
-        let good = score_text_match("Blinding Lights", &artists, 200, "Blinding Lights", "The Weeknd", 201);
-        let live = score_text_match("Blinding Lights", &artists, 200, "Blinding Lights (Live)", "Fan", 202);
-        let wrong_dur = score_text_match("Blinding Lights", &artists, 200, "Blinding Lights", "The Weeknd", 30);
+        let good = score_text_match(
+            "Blinding Lights",
+            &artists,
+            200,
+            "Blinding Lights",
+            "The Weeknd",
+            201,
+        );
+        let live = score_text_match(
+            "Blinding Lights",
+            &artists,
+            200,
+            "Blinding Lights (Live)",
+            "Fan",
+            202,
+        );
+        let wrong_dur = score_text_match(
+            "Blinding Lights",
+            &artists,
+            200,
+            "Blinding Lights",
+            "The Weeknd",
+            30,
+        );
         assert!(good.unwrap() > live.unwrap_or(-999));
         assert!(wrong_dur.is_none());
 

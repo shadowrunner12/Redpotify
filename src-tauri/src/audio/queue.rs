@@ -86,6 +86,22 @@ impl PlaybackQueue {
         self.current_track().cloned()
     }
 
+    pub fn peek_next_track(&self) -> Option<SpotifyTrack> {
+        let pos = self.order_pos?;
+        if self.repeat == RepeatMode::One {
+            return self.current_track().cloned();
+        }
+        if pos + 1 < self.order.len() {
+            let idx = *self.order.get(pos + 1)?;
+            self.tracks.get(idx).cloned()
+        } else if self.repeat == RepeatMode::All && !self.order.is_empty() {
+            let idx = *self.order.first()?;
+            self.tracks.get(idx).cloned()
+        } else {
+            None
+        }
+    }
+
     pub fn next_track(&mut self) -> Option<SpotifyTrack> {
         let pos = self.order_pos?;
         if self.repeat == RepeatMode::One {

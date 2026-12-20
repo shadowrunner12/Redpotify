@@ -367,3 +367,18 @@ export async function exportDiagnosticReport(diagResults?: EngineDiagnostic[]): 
   if (!isTauriRuntime()) return 'Redpotify browser preview';
   return invoke<string>('export_diagnostic_report', { diagResults: diagResults ?? [] });
 }
+
+export async function spotifyGetAlbumTracks(
+  albumId: string,
+  albumTitle: string,
+  artistHint: string,
+  coverUrl: string | null,
+): Promise<SpotifyTrack[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<SpotifyTrack[]>('spotify_get_album_tracks', {
+    albumId,
+    albumTitle,
+    artistHint,
+    coverUrl,
+  });
+}

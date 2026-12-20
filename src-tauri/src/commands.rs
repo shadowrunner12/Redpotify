@@ -3,9 +3,9 @@ use crate::audio::player::PlaybackState;
 use crate::audio::queue::{QueueSnapshot, RepeatMode};
 use crate::audio::source::{
     build_full_diagnostic_report, clear_stream_cache_dir, download_verified_audio_to_dir,
-    get_audio_tools_status, install_or_repair_audio_tools, is_decodable, is_valid_audio_file,
-    mime_to_ext, run_audio_diagnostics, search_candidates, AudioCandidate, AudioToolsStatus,
-    EngineDiagnostic,
+    fast_resolve_youtube_id, get_audio_tools_status, install_or_repair_audio_tools, is_decodable,
+    is_valid_audio_file, mime_to_ext, run_audio_diagnostics, search_candidates,
+    start_live_ytdlp_stream, AudioCandidate, AudioToolsStatus, EngineDiagnostic,
 };
 use crate::config::{app_data_dir, AppSettings};
 use crate::db::{CacheStats, SavedTrackMatch};
@@ -15,8 +15,8 @@ use crate::lyrics::{fetch_lrclib_lyrics, LyricsData};
 use crate::network::{build_http_client, test_connection, ProxyTarget, ProxyTestResult};
 use crate::spotify::auth::{exchange_sp_dc_for_token, is_token_expired};
 use crate::spotify::client::{
-    fetch_home_feed, fetch_liked_songs, fetch_playlist_tracks, fetch_profile, fetch_user_playlists,
-    search_catalog, toggle_like_track,
+    fetch_album_tracks, fetch_home_feed, fetch_liked_songs, fetch_playlist_tracks, fetch_profile,
+    fetch_user_playlists, search_catalog, toggle_like_track,
 };
 use crate::spotify::models::{
     HomeCard, HomeSection, SearchResults, SpotifyAuthStatus, SpotifyPlaylist, SpotifySession,
@@ -25,7 +25,9 @@ use crate::spotify::models::{
 use crate::updater::{check_github_release, download_installer, UpdateInfo};
 use crate::AppState;
 use serde::Serialize;
+use std::path::Path;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 use tauri::{AppHandle, Manager, State, Url, WebviewUrl, WebviewWindowBuilder};
 
 #[derive(Debug, Clone, Serialize)]
@@ -60,12 +62,109 @@ async fn ensure_valid_session(
     Ok((client, session, settings))
 }
 
+fn find_cached_track_file(cache_dir: &Path, spotify_id: &str) -> Option<std::path::PathBuf> {
+    let entries = std::fs::read_dir(cache_dir).ok()?;
+    let prefix = format!("{spotify_id}_");
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let matches = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| {
+                n.starts_with(&prefix)
+                    && !n.ends_with(".part")
+                    && !n.contains("_ytdlp_t")
+                    && !n.contains("_stream_t")
+            })
+            .unwrap_or(false);
+        if matches {
+            if is_valid_audio_file(&p) && is_decodable(&p) {
+                return Some(p);
+            }
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+    None
+}
+
+fn spawn_background_next_precache(state: &AppState, current_id: &str) {
+    let next_track = state
+        .queue
+        .lock()
+        .ok()
+        .and_then(|q| q.peek_next_track())
+        .filter(|t| t.id != current_id);
+    let Some(next) = next_track else {
+        return;
+    };
+    if state
+        .db
+        .get_offline_download(&next.id)
+        .ok()
+        .flatten()
+        .map(|d| std::path::Path::new(&d.file_path).exists())
+        .unwrap_or(false)
+    {
+        return;
+    }
+    let Ok(settings) = state.db.load_settings() else {
+        return;
+    };
+    if !settings.gapless_playback {
+        return;
+    }
+    let saved_id = state
+        .db
+        .get_track_match(&next.id)
+        .ok()
+        .flatten()
+        .map(|m| m.source_id);
+
+    tokio::spawn(async move {
+        // Wait 5s so the active live stream finishes buffering at full bandwidth first
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let cache_dir = app_data_dir().join("stream_cache");
+        if find_cached_track_file(&cache_dir, &next.id).is_some() {
+            return;
+        }
+        let Ok(client) = build_http_client(&settings.proxy, ProxyTarget::AudioSource) else {
+            return;
+        };
+        let sid = match saved_id {
+            Some(id) => id,
+            None => fast_resolve_youtube_id(&client, &next)
+                .await
+                .map(|c| c.source_id)
+                .unwrap_or_default(),
+        };
+        if let Ok((_, path, _)) = download_verified_audio_to_dir(
+            &client,
+            &next,
+            &sid,
+            &next.name,
+            &settings.audio_quality,
+            &settings.proxy,
+            &cache_dir,
+            &next.id,
+        )
+        .await
+        {
+            let _ = crate::cache::enforce_dir_size_limit(
+                &cache_dir,
+                settings.cache_limit_mb,
+                Some(path.as_path()),
+            );
+        }
+    });
+}
+
 async fn stream_track_into_player(
     state: &AppState,
     raw_track: &SpotifyTrack,
 ) -> AppResult<PlaybackState> {
     let my_gen = state.play_generation.fetch_add(1, Ordering::SeqCst) + 1;
-    state.player.set_loading(true);
+    // Immediately stop previous audio & terminate any active streaming subprocesses (< 1 ms)
+    state.player.stop_for_track_switch();
 
     // Enrich partial Home card tracks (duration_ms == 0) from SQLite track/recently_played cache
     let track = if raw_track.duration_ms == 0 {
@@ -77,13 +176,15 @@ async fn stream_track_into_player(
         raw_track.clone()
     };
 
-    // Offline-first playback: play directly from disk with zero network traffic if downloaded
+    // 1. Offline-first playback: instant 0ms disk playback
     if let Ok(Some(dl)) = state.db.get_offline_download(&track.id) {
         let local_path = std::path::PathBuf::from(&dl.file_path);
         if local_path.exists() && is_decodable(&local_path) {
             if state.play_generation.load(Ordering::SeqCst) == my_gen {
                 let label = format!("Offline · {}", dl.quality);
                 state.player.load_file(local_path, track.duration_ms, label)?;
+                let _ = state.db.record_recently_played(&track);
+                spawn_background_next_precache(state, &track.id);
             }
             return Ok(state.player.state());
         }
@@ -95,92 +196,74 @@ async fn stream_track_into_player(
     let cache_dir = app_data_dir().join("stream_cache");
     std::fs::create_dir_all(&cache_dir)?;
 
-    // Check if we already have a verified AND decodable audio file cached for this track
-    if let Ok(entries) = std::fs::read_dir(&cache_dir) {
-        let prefix = format!("{}_", track.id);
-        for entry in entries.flatten() {
-            let p = entry.path();
-            let matches_prefix = p
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(|n| n.starts_with(&prefix) && !n.ends_with(".part") && !n.contains("_ytdlp_t"))
-                .unwrap_or(false);
-            if matches_prefix {
-                if is_valid_audio_file(&p) && is_decodable(&p) {
-                    if state.play_generation.load(Ordering::SeqCst) == my_gen {
-                        let label = format!("Cached · {}", track.name);
-                        if state.player.load_file(p.clone(), track.duration_ms, label).is_ok() {
-                            let _ = state.db.record_recently_played(&track);
-                            return Ok(state.player.state());
-                        }
-                    } else {
-                        return Ok(state.player.state());
-                    }
-                }
-                // Delete invalid/corrupt cached file immediately so it is never reused
-                let _ = std::fs::remove_file(&p);
+    // 2. Cached playback: instant 0ms disk playback if already streamed/pre-cached
+    if let Some(cached_path) = find_cached_track_file(&cache_dir, &track.id) {
+        if state.play_generation.load(Ordering::SeqCst) == my_gen {
+            let label = format!("Cached · {}", track.name);
+            if state
+                .player
+                .load_file(cached_path.clone(), track.duration_ms, label)
+                .is_ok()
+            {
+                let _ = state.db.record_recently_played(&track);
+                spawn_background_next_precache(state, &track.id);
+                return Ok(state.player.state());
             }
+            let _ = std::fs::remove_file(&cached_path);
+        } else {
+            return Ok(state.player.state());
         }
     }
 
+    // 3. Real-time Live Streaming (`yt-dlp | ffmpeg -> rodio` — plays as soon as ~0.3s of audio arrives!)
     let saved_match = state.db.get_track_match(&track.id)?;
     let mut fresh_candidate: Option<AudioCandidate> = None;
 
-    let (mut source_id, mut source_title) = if let Some(ref saved) = saved_match {
-        (saved.source_id.clone(), saved.title.clone())
-    } else if let Ok(candidates) = search_candidates(&client, &track, &settings.proxy).await {
-        if let Some(best) = candidates.first().cloned() {
-            let pair = (best.source_id.clone(), best.title.clone());
-            fresh_candidate = Some(best);
-            pair
-        } else {
-            (String::new(), track.name.clone())
-        }
+    let source_id = if let Some(ref saved) = saved_match {
+        saved.source_id.clone()
+    } else if let Some(best) = fast_resolve_youtube_id(&client, &track).await {
+        let id = best.source_id.clone();
+        fresh_candidate = Some(best);
+        id
     } else {
-        (String::new(), track.name.clone())
+        String::new()
     };
 
-    let mut dl_res = download_verified_audio_to_dir(
+    if state.play_generation.load(Ordering::SeqCst) != my_gen {
+        return Ok(state.player.state());
+    }
+
+    let mut stream_res = start_live_ytdlp_stream(
         &client,
         &track,
         &source_id,
-        &source_title,
-        &settings.audio_quality,
         &settings.proxy,
         &cache_dir,
-        &track.id,
+        settings.cache_limit_mb,
     )
     .await;
 
-    // If a previously auto-saved source_id failed (e.g. geo-blocked or removed), evict it and retry once with a fresh search
-    if dl_res.is_err() {
+    // If a previously auto-saved source_id failed, evict it and retry inline via ytsearch1
+    if stream_res.is_err() {
         if let Some(ref saved) = saved_match {
-            if !saved.is_manual_override {
+            if !saved.is_manual_override
+                && state.play_generation.load(Ordering::SeqCst) == my_gen
+            {
                 let _ = state.db.delete_auto_track_match(&track.id);
-                if let Ok(candidates) = search_candidates(&client, &track, &settings.proxy).await {
-                    if let Some(alt) = candidates.into_iter().find(|c| c.source_id != saved.source_id)
-                    {
-                        source_id = alt.source_id.clone();
-                        source_title = alt.title.clone();
-                        fresh_candidate = Some(alt);
-                        dl_res = download_verified_audio_to_dir(
-                            &client,
-                            &track,
-                            &source_id,
-                            &source_title,
-                            &settings.audio_quality,
-                            &settings.proxy,
-                            &cache_dir,
-                            &track.id,
-                        )
-                        .await;
-                    }
-                }
+                stream_res = start_live_ytdlp_stream(
+                    &client,
+                    &track,
+                    "",
+                    &settings.proxy,
+                    &cache_dir,
+                    settings.cache_limit_mb,
+                )
+                .await;
             }
         }
     }
 
-    let (resolved, file_path, _size) = match dl_res {
+    let (pcm_buf, label) = match stream_res {
         Ok(ok) => ok,
         Err(err) => {
             if state.play_generation.load(Ordering::SeqCst) == my_gen {
@@ -190,7 +273,11 @@ async fn stream_track_into_player(
         }
     };
 
-    // Only persist automatic track_source_matches AFTER download + decoder verification succeeded
+    if state.play_generation.load(Ordering::SeqCst) != my_gen {
+        pcm_buf.abort_and_kill();
+        return Ok(state.player.state());
+    }
+
     if let Some(best) = fresh_candidate {
         let _ = state.db.save_track_match(&SavedTrackMatch {
             spotify_id: track.id.clone(),
@@ -201,24 +288,13 @@ async fn stream_track_into_player(
         });
     }
 
-    let _ = crate::cache::enforce_dir_size_limit(
-        &cache_dir,
-        settings.cache_limit_mb,
-        Some(file_path.as_path()),
-    );
-
-    // If user already clicked another track while this one was downloading, leave it cached and don't hijack playback
-    if state.play_generation.load(Ordering::SeqCst) != my_gen {
-        return Ok(state.player.state());
-    }
-
-    let label = format!("{} · {}", resolved.provider, resolved.title);
-    if let Err(err) = state.player.load_file(file_path.clone(), track.duration_ms, label) {
-        let _ = std::fs::remove_file(&file_path);
+    if let Err(err) = state.player.load_stream(pcm_buf, track.duration_ms, label) {
         state.player.set_loading(false);
         return Err(err);
     }
+
     let _ = state.db.record_recently_played(&track);
+    spawn_background_next_precache(state, &track.id);
     Ok(state.player.state())
 }
 
@@ -516,6 +592,28 @@ pub async fn spotify_get_playlist_tracks(
 }
 
 #[tauri::command]
+pub async fn spotify_get_album_tracks(
+    state: State<'_, AppState>,
+    album_id: String,
+    album_title: String,
+    artist_hint: String,
+    cover_url: Option<String>,
+) -> AppResult<Vec<SpotifyTrack>> {
+    let (client, session, _) = ensure_valid_session(&state).await?;
+    let tracks = fetch_album_tracks(
+        &client,
+        &session.access_token,
+        &album_id,
+        &album_title,
+        &artist_hint,
+        cover_url,
+    )
+    .await?;
+    let _ = state.db.cache_tracks(&tracks);
+    Ok(tracks)
+}
+
+#[tauri::command]
 pub async fn spotify_toggle_like(
     state: State<'_, AppState>,
     track_id: String,
@@ -680,6 +778,20 @@ pub async fn audio_select_alternative(
     track: SpotifyTrack,
     candidate: AudioCandidate,
 ) -> AppResult<PlaybackState> {
+    let cache_dir = app_data_dir().join("stream_cache");
+    if let Ok(entries) = std::fs::read_dir(&cache_dir) {
+        let prefix = format!("{}_", track.id);
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.starts_with(&prefix))
+                .unwrap_or(false)
+            {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
     state.db.save_track_match(&SavedTrackMatch {
         spotify_id: track.id.clone(),
         provider: candidate.provider,

@@ -213,6 +213,7 @@ pub fn run() {
             commands::spotify_get_playlists,
             commands::spotify_get_liked_songs,
             commands::spotify_get_playlist_tracks,
+            commands::spotify_get_album_tracks,
             commands::spotify_toggle_like,
             commands::spotify_search,
             commands::player_play_track,

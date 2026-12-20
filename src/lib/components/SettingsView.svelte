@@ -285,7 +285,7 @@
 
       {#if draft.proxy.split_proxy}
         <label class="block space-y-1">
-          <span class="text-xs text-rp-muted">Audio Source Proxy URL (empty = direct)</span>
+          <span class="text-xs text-rp-muted">Audio Source Proxy URL (empty = direct without V2Ray)</span>
           <input
             type="text"
             value={draft.proxy.audio_proxy_url ?? ''}
@@ -294,6 +294,18 @@
             class="w-full bg-rp-base border border-rp-border rounded-lg px-3 py-2 text-sm text-white outline-none focus:border-rp-red"
           />
         </label>
+        {#if !draft.proxy.audio_proxy_url}
+          <div class="rounded-lg bg-amber-950/40 border border-amber-600/50 px-3 py-2 text-xs text-amber-200 flex items-center justify-between gap-2">
+            <span>Split Proxy is empty — YouTube / yt-dlp will bypass your V2Ray port and connect DIRECTLY. Uncheck Split Proxy unless V2Ray TUN mode is active.</span>
+            <button
+              type="button"
+              onclick={() => (draft.proxy.split_proxy = false)}
+              class="shrink-0 px-2.5 py-1 rounded bg-amber-500/20 hover:bg-amber-500/30 text-amber-100 font-semibold"
+            >
+              Use Main Proxy
+            </button>
+          </div>
+        {/if}
       {/if}
     {/if}
 
@@ -488,6 +500,14 @@
     </div>
 
     <div class="space-y-2.5 pt-1">
+      <label class="flex items-center justify-between cursor-pointer">
+        <div>
+          <div class="text-sm font-medium text-white">Pre-cache Next Track in Queue</div>
+          <div class="text-xs text-rp-muted">Quietly pre-downloads the upcoming track in background for instant 0ms skip</div>
+        </div>
+        <input type="checkbox" bind:checked={draft.gapless_playback} class="accent-rp-red w-4 h-4" />
+      </label>
+
       <label class="flex items-center justify-between cursor-pointer">
         <div>
           <div class="text-sm font-medium text-white">Low-Spec Mode</div>

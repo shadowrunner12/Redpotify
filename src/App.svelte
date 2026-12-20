@@ -45,6 +45,8 @@
     spotifyGetLikedSongs,
     spotifyGetPlaylists,
     spotifyGetPlaylistTracks,
+    spotifyGetAlbumTracks,
+    spotifySearch,
     spotifyLogout,
     spotifyToggleLike,
   } from './lib/api';
@@ -197,7 +199,7 @@
     const reqId = ++playReqId;
     currentTrack = track;
     playbackError = '';
-    playback = { ...playback, is_loading: true };
+    playback = { ...playback, is_playing: false, is_loading: true, position_ms: 0, finished: false };
     loadLyricsFor(track);
     try {
       const nextState = await playerPlayTrack(track, context);
@@ -214,44 +216,64 @@
   }
 
   async function handleNext() {
+    const reqId = ++playReqId;
     playbackError = '';
+    playback = { ...playback, is_playing: false, is_loading: true, position_ms: 0, finished: false };
     try {
       const next = await playerNext();
       queue = await queueGet();
-      if (next) {
-        currentTrack = next;
-        loadLyricsFor(next);
+      if (reqId === playReqId) {
+        if (next) {
+          currentTrack = next;
+          loadLyricsFor(next);
+        }
+        playback = await playerGetState();
       }
-      playback = await playerGetState();
     } catch (err) {
-      playbackError = String(err);
+      if (reqId === playReqId) {
+        playback = { ...playback, is_loading: false, is_playing: false };
+        playbackError = String(err);
+      }
     }
   }
 
   async function handlePrev() {
+    const reqId = ++playReqId;
     playbackError = '';
+    playback = { ...playback, is_playing: false, is_loading: true, position_ms: 0, finished: false };
     try {
       const prev = await playerPrev();
       queue = await queueGet();
-      if (prev) {
-        currentTrack = prev;
-        loadLyricsFor(prev);
+      if (reqId === playReqId) {
+        if (prev) {
+          currentTrack = prev;
+          loadLyricsFor(prev);
+        }
+        playback = await playerGetState();
       }
-      playback = await playerGetState();
     } catch (err) {
-      playbackError = String(err);
+      if (reqId === playReqId) {
+        playback = { ...playback, is_loading: false, is_playing: false };
+        playbackError = String(err);
+      }
     }
   }
 
   async function handleSelectAlt(candidate: AudioCandidate) {
     if (!currentTrack) return;
+    const reqId = ++playReqId;
     playbackError = '';
-    playback = { ...playback, is_loading: true };
+    playback = { ...playback, is_playing: false, is_loading: true, position_ms: 0, finished: false };
     try {
-      playback = await audioSelectAlternative(currentTrack, candidate);
+      const nextState = await audioSelectAlternative(currentTrack, candidate);
+      if (reqId === playReqId) {
+        playback = nextState;
+      }
     } catch (err) {
-      playback = { ...playback, is_loading: false };
-      playbackError = String(err);
+      if (reqId === playReqId) {
+        playback = { ...playback, is_loading: false, is_playing: false };
+        playbackError = String(err);
+      }
     }
   }
 
@@ -336,7 +358,52 @@
     }
   }
 
-  async function handleHomeCardClick(card: HomeCard) {
+  async function openAlbumCard(card: HomeCard) {
+    activeTab = 'playlist';
+    activePlaylist = {
+      id: card.id,
+      name: card.title,
+      description: card.subtitle,
+      owner: card.subtitle || 'Album',
+      track_count: 0,
+      cover_url: card.cover_url,
+    };
+    tracksLoading = true;
+    tracksError = '';
+    try {
+      activeTracks = await spotifyGetAlbumTracks(card.id, card.title, card.subtitle, card.cover_url);
+      await refreshStats();
+    } catch (err) {
+      tracksError = String(err);
+    } finally {
+      tracksLoading = false;
+    }
+  }
+
+  async function openArtistCard(card: HomeCard) {
+    activeTab = 'playlist';
+    activePlaylist = {
+      id: card.id,
+      name: card.title,
+      description: 'Artist Top Tracks',
+      owner: 'Spotify Artist',
+      track_count: 0,
+      cover_url: card.cover_url,
+    };
+    tracksLoading = true;
+    tracksError = '';
+    try {
+      const res = await spotifySearch(card.title);
+      activeTracks = res.tracks;
+      await refreshStats();
+    } catch (err) {
+      tracksError = String(err);
+    } finally {
+      tracksLoading = false;
+    }
+  }
+
+  async function handleHomeCardClick(card: HomeCard, shelfItems?: HomeCard[]) {
     if (card.kind === 'playlist') {
       await openPlaylist({
         id: card.id,
@@ -346,16 +413,34 @@
         track_count: 0,
         cover_url: card.cover_url,
       });
+    } else if (card.kind === 'album') {
+      await openAlbumCard(card);
+    } else if (card.kind === 'artist') {
+      await openArtistCard(card);
     } else {
-      await playTrack({
+      const targetTrack: SpotifyTrack = {
         id: card.id,
         name: card.title,
-        artists: [card.subtitle],
+        artists: card.subtitle ? card.subtitle.split(',').map((s) => s.trim()).filter(Boolean) : ['Unknown'],
         album_name: '',
         duration_ms: 0,
         cover_url: card.cover_url,
         is_liked: false,
-      });
+      };
+      const contextTracks: SpotifyTrack[] | undefined = shelfItems
+        ? shelfItems
+            .filter((i) => i.kind === 'track')
+            .map((i) => ({
+              id: i.id,
+              name: i.title,
+              artists: i.subtitle ? i.subtitle.split(',').map((s) => s.trim()).filter(Boolean) : ['Unknown'],
+              album_name: '',
+              duration_ms: 0,
+              cover_url: i.cover_url,
+              is_liked: false,
+            }))
+        : undefined;
+      await playTrack(targetTrack, contextTracks && contextTracks.length > 1 ? contextTracks : undefined);
     }
   }
 
@@ -546,12 +631,20 @@
           proxyMode={settings?.proxy.mode ?? 'system'}
           {auth}
           sections={homeSections}
+          {playlists}
+          activeTrackId={currentTrack?.id ?? null}
+          isPlaying={playback.is_playing}
           loading={homeLoading}
           error={homeError}
           onRefresh={syncSpotifyHomeAndPlaylists}
           onOpenLogin={() => (loginModalOpen = true)}
+          onOpenLiked={openLikedSongs}
+          onTogglePlay={async () => {
+            playback = await playerTogglePlay();
+          }}
           onNavigate={(tab) => (activeTab = tab)}
           onCardClick={handleHomeCardClick}
+          onTrackContextMenu={openTrackContextMenu}
         />
       {:else if activeTab === 'search'}
         <SearchView

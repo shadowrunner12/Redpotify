@@ -857,8 +857,92 @@ pub async fn search_catalog(
     Ok(SearchResults { tracks, playlists })
 }
 
+/// Strip `<a href=...>` HTML tags and common entities returned in Spotify Pathfinder descriptions.
+pub fn strip_html_tags(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut in_tag = false;
+    for ch in raw.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#x27;", "'")
+        .replace("&#39;", "'")
+        .replace("&nbsp;", " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Fetch tracks for an Album card clicked on the Home page (with search fallback if Web API 429s).
+pub async fn fetch_album_tracks(
+    client: &Client,
+    token: &str,
+    album_id: &str,
+    album_title: &str,
+    artist_hint: &str,
+    cover_url: Option<String>,
+) -> AppResult<Vec<SpotifyTrack>> {
+    let url = format!("{WEB_API_BASE}/albums/{album_id}/tracks?limit=50");
+    if let Ok(resp) = spotify_send(client, Method::GET, &url, token, false).await {
+        if resp.status().is_success() {
+            if let Ok(json) = resp.json::<Value>().await {
+                let tracks: Vec<SpotifyTrack> = json
+                    .get("items")
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|val| {
+                                let id = val.get("id")?.as_str()?.to_string();
+                                let name = val.get("name")?.as_str()?.to_string();
+                                let artists = val
+                                    .get("artists")
+                                    .and_then(Value::as_array)
+                                    .map(|arr| {
+                                        arr.iter()
+                                            .filter_map(|a| {
+                                                a.get("name")
+                                                    .and_then(Value::as_str)
+                                                    .map(String::from)
+                                            })
+                                            .collect::<Vec<_>>()
+                                    })
+                                    .unwrap_or_default();
+                                let duration_ms =
+                                    val.get("duration_ms").and_then(Value::as_u64).unwrap_or(0);
+                                Some(SpotifyTrack {
+                                    id,
+                                    name,
+                                    artists,
+                                    album_name: album_title.to_string(),
+                                    duration_ms,
+                                    cover_url: cover_url.clone(),
+                                    is_liked: false,
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !tracks.is_empty() {
+                    return Ok(tracks);
+                }
+            }
+        }
+    }
+
+    let fallback_q = format!("{artist_hint} {album_title}");
+    let res = search_catalog(client, token, fallback_q.trim()).await?;
+    Ok(res.tracks)
+}
+
 /// Fetches Spotify Home Feed via Pathfinder v2 `home` (with live-resolved hash),
-/// and enriches with curated Discover/Mix shelves if Spotify's home query returns sparse results.
+/// strips HTML from descriptions, and enriches with parallel Spotify-style shelves when needed.
 pub async fn fetch_home_feed(
     client: &Client,
     token: &str,
@@ -868,7 +952,7 @@ pub async fn fetch_home_feed(
         "timeZone": "UTC",
         "sp_t": "",
         "facet": "",
-        "sectionItemsLimit": 10
+        "sectionItemsLimit": 16
     });
 
     let json_opt = match pathfinder_query(client, token, "home", variables.clone(), None).await {
@@ -887,27 +971,41 @@ pub async fn fetch_home_feed(
 
     let mut sections = Vec::new();
     if let Some(json) = json_opt {
-        if let Some(raw_sections) = json
+        let raw_sections_opt = json
             .pointer("/data/home/sectionContainer/sections/items")
-            .and_then(Value::as_array)
-        {
+            .or_else(|| json.pointer("/data/homeV2/sectionContainer/sections/items"))
+            .and_then(Value::as_array);
+
+        if let Some(raw_sections) = raw_sections_opt {
             for sec in raw_sections {
                 let title = sec
                     .pointer("/data/title/text")
                     .or_else(|| sec.pointer("/data/title/transformedLabel"))
                     .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
                     .unwrap_or("Made For You")
                     .to_string();
 
                 let mut cards = Vec::new();
                 if let Some(items) = sec.pointer("/sectionItems/items").and_then(Value::as_array) {
                     for item in items {
-                        let Some(d) = item.pointer("/content/data") else {
+                        let Some(d) = item
+                            .pointer("/content/data")
+                            .or_else(|| item.get("content"))
+                        else {
                             continue;
                         };
-                        let uri = d.get("uri").and_then(Value::as_str).unwrap_or("");
+                        let uri = d
+                            .get("uri")
+                            .or_else(|| item.get("uri"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
                         let id = id_from_uri(uri);
-                        if id.is_empty() {
+                        if id.is_empty()
+                            || uri.contains(":episode:")
+                            || uri.contains(":show:")
+                            || uri.contains(":audiobook:")
+                        {
                             continue;
                         }
                         let kind = if uri.contains(":playlist:") {
@@ -925,14 +1023,29 @@ pub async fn fetch_home_feed(
                             .and_then(Value::as_str)
                             .unwrap_or("Untitled")
                             .to_string();
-                        let subtitle = d
-                            .get("description")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                            .or_else(|| d.pointer("/artists/items/0/profile/name").and_then(Value::as_str))
-                            .or_else(|| d.pointer("/ownerV2/data/name").and_then(Value::as_str))
-                            .unwrap_or("Spotify Mix")
-                            .to_string();
+                        let raw_sub = if kind == "artist" {
+                            "Artist"
+                        } else {
+                            d.get("description")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .or_else(|| {
+                                    d.pointer("/artists/items/0/profile/name")
+                                        .and_then(Value::as_str)
+                                })
+                                .or_else(|| {
+                                    d.pointer("/ownerV2/data/name").and_then(Value::as_str)
+                                })
+                                .unwrap_or("Spotify")
+                        };
+                        let subtitle = {
+                            let cleaned = strip_html_tags(raw_sub);
+                            if cleaned.is_empty() {
+                                "Spotify".to_string()
+                            } else {
+                                cleaned
+                            }
+                        };
                         let cover_url = d
                             .pointer("/images/items/0/sources/0/url")
                             .or_else(|| d.pointer("/coverArt/sources/0/url"))
@@ -958,34 +1071,76 @@ pub async fn fetch_home_feed(
         }
     }
 
-    // If Pathfinder `home` returned fewer than 2 shelves, enrich Home with curated Discovery & Top Hits via Pathfinder searchDesktop
-    if sections.len() < 2 {
-        let curated_queries = [
-            ("Top Hits & Popular Tracks", "Today's Top Hits"),
-            ("Curated Mixes & Playlists", "Daily Mix"),
+    // If Pathfinder `home` returned fewer than 3 shelves, enrich Home in parallel with Spotify-style shelves
+    if sections.len() < 3 {
+        let (r_mix, r_hits, r_chill, r_persian) = tokio::join!(
+            search_catalog(client, token, "Daily Mix"),
+            search_catalog(client, token, "Today's Top Hits"),
+            search_catalog(client, token, "Chill Vibes"),
+            search_catalog(client, token, "Persian Hits")
+        );
+
+        let extra_shelves = [
+            ("Made For You", r_mix, true),
+            ("Today's Biggest Hits", r_hits, false),
+            ("Chill & Late Night", r_chill, true),
+            ("Persian & Regional Hits", r_persian, false),
         ];
-        for (shelf_title, query) in curated_queries {
-            if let Ok(res) = search_catalog(client, token, query).await {
-                let mut cards: Vec<HomeCard> = res
-                    .playlists
-                    .into_iter()
-                    .take(4)
-                    .map(|p| HomeCard {
-                        id: p.id,
-                        kind: "playlist".to_string(),
-                        title: p.name,
-                        subtitle: p.owner,
-                        cover_url: p.cover_url,
-                    })
-                    .collect();
-                for t in res.tracks.into_iter().take(4) {
-                    cards.push(HomeCard {
-                        id: t.id,
-                        kind: "track".to_string(),
-                        title: t.name,
-                        subtitle: t.artists.join(", "),
-                        cover_url: t.cover_url,
-                    });
+
+        for (shelf_title, res_opt, playlists_first) in extra_shelves {
+            if sections.iter().any(|s| s.title == shelf_title) {
+                continue;
+            }
+            if let Ok(res) = res_opt {
+                let mut cards: Vec<HomeCard> = Vec::new();
+                if playlists_first {
+                    for p in res.playlists.into_iter().take(6) {
+                        let sub = strip_html_tags(&p.description);
+                        cards.push(HomeCard {
+                            id: p.id,
+                            kind: "playlist".to_string(),
+                            title: p.name,
+                            subtitle: if sub.is_empty() {
+                                format!("By {}", p.owner)
+                            } else {
+                                sub
+                            },
+                            cover_url: p.cover_url,
+                        });
+                    }
+                    for t in res.tracks.into_iter().take(4) {
+                        cards.push(HomeCard {
+                            id: t.id,
+                            kind: "track".to_string(),
+                            title: t.name,
+                            subtitle: t.artists.join(", "),
+                            cover_url: t.cover_url,
+                        });
+                    }
+                } else {
+                    for t in res.tracks.into_iter().take(6) {
+                        cards.push(HomeCard {
+                            id: t.id,
+                            kind: "track".to_string(),
+                            title: t.name,
+                            subtitle: t.artists.join(", "),
+                            cover_url: t.cover_url,
+                        });
+                    }
+                    for p in res.playlists.into_iter().take(4) {
+                        let sub = strip_html_tags(&p.description);
+                        cards.push(HomeCard {
+                            id: p.id,
+                            kind: "playlist".to_string(),
+                            title: p.name,
+                            subtitle: if sub.is_empty() {
+                                format!("By {}", p.owner)
+                            } else {
+                                sub
+                            },
+                            cover_url: p.cover_url,
+                        });
+                    }
                 }
                 if !cards.is_empty() {
                     sections.push(HomeSection {
