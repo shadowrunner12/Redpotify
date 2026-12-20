@@ -36,8 +36,34 @@ pub struct PcmInner {
     pub error: Option<String>,
 }
 
-/// Shared live PCM stream buffer fed by `yt-dlp | ffmpeg` in real time.
-/// Allows playback to begin as soon as the first ~0.3s of audio arrives, supports O(1) seeking,
+fn kill_child_tree(child: &mut Child) {
+    #[cfg(windows)]
+    let maybe_pid = match child.try_wait() {
+        Ok(None) => Some(child.id()),
+        _ => None,
+    };
+
+    let _ = child.kill();
+    let _ = child.wait();
+
+    #[cfg(windows)]
+    if let Some(pid) = maybe_pid {
+        thread::spawn(move || {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let mut tk = std::process::Command::new("taskkill");
+            tk.creation_flags(CREATE_NO_WINDOW);
+            let _ = tk
+                .args(["/F", "/T", "/PID", &pid.to_string()])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        });
+    }
+}
+
+/// Shared live PCM stream buffer fed by `yt-dlp` + `ffmpeg` in real time.
+/// Allows playback to begin as soon as the first ~0.2s of audio arrives, supports O(1) seeking,
 /// and kills child processes immediately when switching tracks.
 pub struct SharedPcmBuffer {
     pub inner: Mutex<PcmInner>,
@@ -96,7 +122,38 @@ impl SharedPcmBuffer {
         self.inner.lock().map(|g| g.aborted).unwrap_or(true)
     }
 
-    /// Immediately abort streaming and kill `yt-dlp` / `ffmpeg` child processes (< 1 ms).
+    /// Register a newly spawned child process (`ffmpeg`) so track switching kills it immediately.
+    /// Returns `false` and kills `child` immediately if the stream was already aborted.
+    pub fn register_child(&self, mut child: Child) -> bool {
+        if self.is_aborted() {
+            kill_child_tree(&mut child);
+            return false;
+        }
+        if let Ok(mut kids) = self.children.lock() {
+            if self.is_aborted() {
+                kill_child_tree(&mut child);
+                return false;
+            }
+            kids.push(child);
+            true
+        } else {
+            kill_child_tree(&mut child);
+            false
+        }
+    }
+
+    /// Non-blocking check whether child at `index` (e.g. `0` for `yt-dlp`) is still running.
+    pub fn is_child_running(&self, index: usize) -> bool {
+        let Ok(mut kids) = self.children.lock() else {
+            return false;
+        };
+        let Some(child) = kids.get_mut(index) else {
+            return false;
+        };
+        matches!(child.try_wait(), Ok(None))
+    }
+
+    /// Immediately abort streaming and kill `yt-dlp` / `deno` / `ffmpeg` process trees (< 1 ms).
     pub fn abort_and_kill(&self) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.aborted = true;
@@ -105,8 +162,7 @@ impl SharedPcmBuffer {
         }
         if let Ok(mut kids) = self.children.lock() {
             for mut child in kids.drain(..) {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_child_tree(&mut child);
             }
         }
     }

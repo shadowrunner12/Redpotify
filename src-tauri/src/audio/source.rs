@@ -142,7 +142,15 @@ pub fn is_decodable(path: &Path) -> bool {
     .unwrap_or(false)
 }
 
-/// Remove leftover `.part`/`_tmp` files and any corrupt or undecodable files in `stream_cache` on startup.
+/// Check whether a saved track match ID is a valid 11-character YouTube video ID
+/// (filters out legacy SoundCloud/JioSaavn IDs stored in SQLite by earlier versions).
+pub fn is_valid_youtube_video_id(s: &str) -> bool {
+    s.len() == 11
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Remove leftover `.part`/`_tmp`/`_raw_t` files and any corrupt or undecodable files in `stream_cache` on startup.
 pub fn cleanup_corrupt_stream_cache() {
     let cache_dir = app_data_dir().join("stream_cache");
     let Ok(entries) = std::fs::read_dir(&cache_dir) else {
@@ -157,10 +165,12 @@ pub fn cleanup_corrupt_stream_cache() {
         let is_temp = path
             .extension()
             .and_then(|e| e.to_str())
-            .map(|e| e.eq_ignore_ascii_case("part"))
+            .map(|e| e.eq_ignore_ascii_case("part") || e.eq_ignore_ascii_case("ytdl"))
             .unwrap_or(false)
             || fname.contains("_ytdlp_t")
-            || fname.contains("_stream_t");
+            || fname.contains("_stream_t")
+            || fname.contains("_raw_t")
+            || fname.contains("-Frag");
         if is_temp || !is_valid_audio_file(&path) || !is_decodable(&path) {
             let _ = std::fs::remove_file(&path);
         }
@@ -559,28 +569,32 @@ fn ffmpeg_managed_path() -> PathBuf {
 }
 
 fn apply_proxy_env(cmd: &mut Command, proxy_arg: &Option<String>) {
+    let all_keys = [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ];
     match proxy_arg.as_deref() {
         Some("") => {
-            for k in [
-                "HTTP_PROXY",
-                "HTTPS_PROXY",
-                "ALL_PROXY",
-                "http_proxy",
-                "https_proxy",
-                "all_proxy",
-            ] {
+            for k in all_keys {
                 cmd.env_remove(k);
             }
         }
+        Some(p) if p.starts_with("socks5h://") || p.starts_with("socks5://") => {
+            // Child tools like `deno.exe` reject `socks5h://` inside HTTP_PROXY/HTTPS_PROXY;
+            // `yt-dlp` gets `--proxy socks5h://...` directly on CLI, and ALL_PROXY uses standard `socks5://`.
+            for k in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
+                cmd.env_remove(k);
+            }
+            let std_socks = p.replacen("socks5h://", "socks5://", 1);
+            cmd.env("ALL_PROXY", &std_socks);
+            cmd.env("all_proxy", &std_socks);
+        }
         Some(p) => {
-            for k in [
-                "HTTP_PROXY",
-                "HTTPS_PROXY",
-                "ALL_PROXY",
-                "http_proxy",
-                "https_proxy",
-                "all_proxy",
-            ] {
+            for k in all_keys {
                 cmd.env(k, p);
             }
         }
@@ -1050,11 +1064,84 @@ fn build_ytdlp_auth_args() -> (String, Vec<String>) {
     )
 }
 
-// ---------- Single Ultra-Fast Real-Time Streaming Engine (`yt-dlp | ffmpeg -> rodio`) ----------
+// ---------- Single Ultra-Fast Real-Time Streaming Engine (`yt-dlp` Growing File -> `ffmpeg` -> `rodio`) ----------
 
-/// Spawn `yt-dlp -o - | ffmpeg -probesize 32768 -analyzeduration 0 -fflags nobuffer`
-/// to stream decoded PCM samples into `SharedPcmBuffer` in real time (starting playback as soon
-/// as ~0.3s of audio arrives!) while simultaneously writing `<track_id>_yt.mp3` to `stream_cache`.
+fn ytdlp_persistent_cache_dir() -> PathBuf {
+    let dir = app_data_dir().join("ytdlp_cache");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+/// Locate the active sequential growing media file `<raw_stem>.<ext>` while ignoring
+/// transient fragment/state files (`-Frag`, `.part`, `.ytdl`, `.temp.`).
+fn find_growing_stream_file(dir: &Path, raw_stem: &str) -> Option<(PathBuf, u64)> {
+    let prefix_dot = format!("{raw_stem}.");
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !fname.starts_with(&prefix_dot)
+            || fname.contains("-Frag")
+            || fname.ends_with(".part")
+            || fname.ends_with(".ytdl")
+            || fname.contains(".temp.")
+        {
+            continue;
+        }
+        let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        return Some((path, len));
+    }
+    None
+}
+
+fn cleanup_raw_stem_files(dir: &Path, raw_stem: &str) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.starts_with(raw_stem))
+            .unwrap_or(false)
+        {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+fn summarize_stream_error(lines: &[String], fallback: &str) -> String {
+    let joined = lines.join(" || ");
+    if joined.contains("not a bot") || joined.contains("Sign in to confirm") {
+        return "YouTube rejected cookies/IP (re-export youtube_cookies.txt)".to_string();
+    }
+    if joined.contains("Video unavailable") {
+        return "YouTube video unavailable in this region/account".to_string();
+    }
+    if let Some(err_line) = lines
+        .iter()
+        .rev()
+        .find(|l| l.contains("ERROR:") || l.starts_with("ffmpeg:"))
+        .or_else(|| lines.last())
+    {
+        return err_line.chars().take(150).collect();
+    }
+    fallback.to_string()
+}
+
+/// Real-time growing-file live streaming engine:
+/// 1. `yt-dlp` writes sequential bytes/fragments directly to `<raw_stem>.<ext>` (`--no-part --fixup never --hls-prefer-native`)
+///    using its own Python `socks5h://` / `http://` V2Ray proxy stack and cached `--remote-components ejs:github` solver.
+/// 2. As soon as the first ~24 KB (~1.5s of audio + container header) lands on disk, our Rust tail-feeder pipes
+///    incoming bytes live into `ffmpeg -i pipe:0 -> s16le PCM -> SharedPcmBuffer` while `yt-dlp` is still downloading!
+/// 3. Playback begins after just `0.20s` (`17,640` PCM samples) is decoded, and once the track finishes streaming,
+///    the completed file is automatically finalized into `stream_cache/<track_id>_yt.mp3` for 0ms replays.
 pub async fn start_live_ytdlp_stream(
     client: &Client,
     track: &SpotifyTrack,
@@ -1075,18 +1162,22 @@ pub async fn start_live_ytdlp_stream(
     })?;
 
     let _ = std::fs::create_dir_all(cache_dir);
+    let ytdlp_cache = ytdlp_persistent_cache_dir();
     let seq = YTDLP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let cache_final = cache_dir.join(format!("{}_yt.mp3", track.id));
-    let cache_tmp = cache_dir.join(format!("{}_stream_t{seq}.mp3", track.id));
+    let raw_stem = format!("{}_raw_t{seq}", track.id);
+    let out_tmpl = cache_dir
+        .join(format!("{raw_stem}.%(ext)s"))
+        .to_string_lossy()
+        .to_string();
 
-    let target = if yt_source_id.is_empty() {
+    let target = if is_valid_youtube_video_id(yt_source_id) {
+        format!("https://www.youtube.com/watch?v={yt_source_id}")
+    } else {
         format!(
             "ytsearch1:{} - {} official audio",
             track.artists.join(" "),
             track.name
         )
-    } else {
-        format!("https://www.youtube.com/watch?v={yt_source_id}")
     };
 
     let proxy_arg = proxy.effective_cli_proxy_arg();
@@ -1101,10 +1192,15 @@ pub async fn start_live_ytdlp_stream(
     yt_cmd.args([
         "-f",
         "bestaudio[ext=webm]/bestaudio[acodec=opus]/bestaudio[ext=m4a]/bestaudio",
+        "--concurrent-fragments",
+        "1",
+        "--hls-prefer-native",
         "--no-playlist",
-        "--no-warnings",
+        "--no-progress",
+        "--no-part",
+        "--fixup",
+        "never",
         "--no-check-certificates",
-        "--no-cache-dir",
         "--buffer-size",
         "16K",
         "--socket-timeout",
@@ -1112,10 +1208,17 @@ pub async fn start_live_ytdlp_stream(
         "--retries",
         "2",
         "-o",
-        "-",
+        &out_tmpl,
     ]);
+    yt_cmd.arg("--cache-dir").arg(&ytdlp_cache);
+    yt_cmd.arg("--ffmpeg-location").arg(&ffmpeg_bin);
     if let Some(ref deno) = deno_opt {
-        yt_cmd.args(["--js-runtimes", &format!("deno:{}", deno.display())]);
+        yt_cmd.args([
+            "--js-runtimes",
+            &format!("deno:{}", deno.display()),
+            "--remote-components",
+            "ejs:github",
+        ]);
     }
     if let Some(ref p) = proxy_arg {
         yt_cmd.args(["--proxy", p]);
@@ -1125,74 +1228,17 @@ pub async fn start_live_ytdlp_stream(
     }
     yt_cmd.arg(&target);
     yt_cmd.stdin(Stdio::null());
-    yt_cmd.stdout(Stdio::piped());
+    yt_cmd.stdout(Stdio::null());
     yt_cmd.stderr(Stdio::piped());
 
     let mut yt_child = yt_cmd
         .spawn()
         .map_err(|e| AppError::Spotify(format!("Failed to launch yt-dlp: {e}")))?;
-    let yt_stdout = yt_child
-        .stdout
-        .take()
-        .ok_or_else(|| AppError::Spotify("Failed to open yt-dlp stdout pipe".to_string()))?;
     let yt_stderr = yt_child.stderr.take();
 
-    let sr_str = STREAM_SAMPLE_RATE.to_string();
-    let ch_str = STREAM_CHANNELS.to_string();
-    let mut ff_cmd = Command::new(&ffmpeg_bin);
-    apply_no_window(&mut ff_cmd);
-    ff_cmd.args([
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-fflags",
-        "nobuffer",
-        "-flags",
-        "low_delay",
-        "-probesize",
-        "32768",
-        "-analyzeduration",
-        "0",
-        "-i",
-        "pipe:0",
-        "-vn",
-        "-f",
-        "s16le",
-        "-ac",
-        &ch_str,
-        "-ar",
-        &sr_str,
-        "pipe:1",
-        "-y",
-        "-vn",
-        "-c:a",
-        "libmp3lame",
-        "-q:a",
-        "3",
-    ]);
-    ff_cmd.arg(&cache_tmp);
-    ff_cmd.stdin(Stdio::from(yt_stdout));
-    ff_cmd.stdout(Stdio::piped());
-    ff_cmd.stderr(Stdio::piped());
-
-    let mut ff_child = match ff_cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = yt_child.kill();
-            let _ = yt_child.wait();
-            return Err(AppError::Spotify(format!("Failed to launch FFmpeg: {e}")));
-        }
-    };
-    let mut ff_stdout = ff_child
-        .stdout
-        .take()
-        .ok_or_else(|| AppError::Spotify("Failed to open FFmpeg stdout pipe".to_string()))?;
-    let ff_stderr = ff_child.stderr.take();
-
-    let pcm_buf = SharedPcmBuffer::new(vec![yt_child, ff_child]);
-
-    // Drain yt-dlp + ffmpeg stderr asynchronously so OS pipe buffers never block
+    let pcm_buf = SharedPcmBuffer::new(vec![yt_child]);
     let err_log = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+
     if let Some(se) = yt_stderr {
         let log_clone = Arc::clone(&err_log);
         thread::spawn(move || {
@@ -1200,36 +1246,202 @@ pub async fn start_live_ytdlp_stream(
                 let t = line.trim().to_string();
                 if !t.is_empty() {
                     if let Ok(mut g) = log_clone.lock() {
-                        if g.len() < 25 {
-                            g.push(t);
+                        if g.len() >= 40 {
+                            g.remove(0);
                         }
-                    }
-                }
-            }
-        });
-    }
-    if let Some(se) = ff_stderr {
-        let log_clone = Arc::clone(&err_log);
-        thread::spawn(move || {
-            for line in BufReader::new(se).lines().map_while(Result::ok) {
-                let t = line.trim().to_string();
-                if !t.is_empty() {
-                    if let Ok(mut g) = log_clone.lock() {
-                        if g.len() < 25 {
-                            g.push(format!("ffmpeg: {t}"));
-                        }
+                        g.push(t);
                     }
                 }
             }
         });
     }
 
-    // Background PCM pipe reader + automatic cache finalizer
-    let buf_writer = Arc::clone(&pcm_buf);
-    let err_reader = Arc::clone(&err_log);
+    // Coordinator thread: tails `<raw_stem>.<ext>` as soon as >=24 KB arrives -> pipes into `ffmpeg` -> `SharedPcmBuffer`
+    let buf_coord = Arc::clone(&pcm_buf);
+    let err_coord = Arc::clone(&err_log);
     let cache_dir_owned = cache_dir.to_path_buf();
+    let raw_stem_owned = raw_stem.clone();
+    let track_id_owned = track.id.clone();
+    let ffmpeg_bin_owned = ffmpeg_bin.clone();
     let target_for_log = target.clone();
+
     thread::spawn(move || {
+        // Phase 1: Wait for first >=24 KB of sequential container header + audio packets
+        let wait_start = Instant::now();
+        let raw_path_opt: Option<PathBuf> = loop {
+            if buf_coord.is_aborted() {
+                break None;
+            }
+            if let Some((path, len)) = find_growing_stream_file(&cache_dir_owned, &raw_stem_owned) {
+                if len >= 24_576 {
+                    break Some(path);
+                }
+                if !buf_coord.is_child_running(0) && len >= 4_096 {
+                    break Some(path);
+                }
+            }
+            if !buf_coord.is_child_running(0) {
+                if let Some((path, len)) =
+                    find_growing_stream_file(&cache_dir_owned, &raw_stem_owned)
+                {
+                    if len >= 4_096 {
+                        break Some(path);
+                    }
+                }
+                break None;
+            }
+            if wait_start.elapsed() > Duration::from_secs(38) {
+                break None;
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+
+        let Some(raw_path) = raw_path_opt else {
+            if !buf_coord.is_aborted() {
+                // Brief pause so stderr reader flushes final ERROR line from yt-dlp
+                thread::sleep(Duration::from_millis(40));
+                let lines = err_coord.lock().map(|g| g.clone()).unwrap_or_default();
+                let msg = summarize_stream_error(
+                    &lines,
+                    "yt-dlp exited without audio data (check V2Ray proxy / cookies)",
+                );
+                append_diag_log(&format!(
+                    "live stream failed before first bytes (target={}): {}",
+                    target_for_log,
+                    lines.join(" || ")
+                ));
+                buf_coord.finish(Some(msg));
+            }
+            cleanup_raw_stem_files(&cache_dir_owned, &raw_stem_owned);
+            return;
+        };
+
+        // Open growing file with shared read/write access (retry briefly in case Windows Defender scans file creation)
+        let mut raw_file_opt = None;
+        for _ in 0..6 {
+            if let Ok(f) = File::open(&raw_path) {
+                raw_file_opt = Some(f);
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        let Some(mut raw_file) = raw_file_opt else {
+            buf_coord.finish(Some("Could not open live audio stream buffer file".to_string()));
+            cleanup_raw_stem_files(&cache_dir_owned, &raw_stem_owned);
+            return;
+        };
+
+        // Phase 2: Launch low-latency single-output FFmpeg PCM decoder (`pipe:0 -> s16le pipe:1`)
+        let sr_str = STREAM_SAMPLE_RATE.to_string();
+        let ch_str = STREAM_CHANNELS.to_string();
+        let mut ff_cmd = Command::new(&ffmpeg_bin_owned);
+        apply_no_window(&mut ff_cmd);
+        ff_cmd.args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-fflags",
+            "nobuffer",
+            "-flags",
+            "low_delay",
+            "-i",
+            "pipe:0",
+            "-vn",
+            "-f",
+            "s16le",
+            "-ac",
+            &ch_str,
+            "-ar",
+            &sr_str,
+            "pipe:1",
+        ]);
+        ff_cmd.stdin(Stdio::piped());
+        ff_cmd.stdout(Stdio::piped());
+        ff_cmd.stderr(Stdio::piped());
+
+        let mut ff_child = match ff_cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                buf_coord.finish(Some(format!("Failed to launch FFmpeg: {e}")));
+                cleanup_raw_stem_files(&cache_dir_owned, &raw_stem_owned);
+                return;
+            }
+        };
+        let Some(mut ff_stdin) = ff_child.stdin.take() else {
+            let _ = ff_child.kill();
+            buf_coord.finish(Some("Failed to open FFmpeg stdin".to_string()));
+            cleanup_raw_stem_files(&cache_dir_owned, &raw_stem_owned);
+            return;
+        };
+        let Some(mut ff_stdout) = ff_child.stdout.take() else {
+            let _ = ff_child.kill();
+            buf_coord.finish(Some("Failed to open FFmpeg stdout".to_string()));
+            cleanup_raw_stem_files(&cache_dir_owned, &raw_stem_owned);
+            return;
+        };
+        if let Some(se) = ff_child.stderr.take() {
+            let log_clone = Arc::clone(&err_coord);
+            thread::spawn(move || {
+                for line in BufReader::new(se).lines().map_while(Result::ok) {
+                    let t = line.trim().to_string();
+                    if !t.is_empty() {
+                        if let Ok(mut g) = log_clone.lock() {
+                            if g.len() >= 40 {
+                                g.remove(0);
+                            }
+                            g.push(format!("ffmpeg: {t}"));
+                        }
+                    }
+                }
+            });
+        }
+
+        if !buf_coord.register_child(ff_child) {
+            cleanup_raw_stem_files(&cache_dir_owned, &raw_stem_owned);
+            return;
+        }
+
+        // Phase 3A: Live tail-feeder thread (`raw_file` -> `ff_stdin`) as yt-dlp downloads
+        let buf_for_feeder = Arc::clone(&buf_coord);
+        let feeder_handle = thread::spawn(move || {
+            let mut chunk = [0u8; 32_768];
+            let mut idle_since: Option<Instant> = None;
+            loop {
+                if buf_for_feeder.is_aborted() {
+                    break;
+                }
+                match raw_file.read(&mut chunk) {
+                    Ok(n) if n > 0 => {
+                        idle_since = None;
+                        if ff_stdin.write_all(&chunk[..n]).is_err() {
+                            break;
+                        }
+                        let _ = ff_stdin.flush();
+                    }
+                    Ok(_) => {
+                        if !buf_for_feeder.is_child_running(0) {
+                            // Drain any final bytes written right before yt-dlp exited
+                            while let Ok(n) = raw_file.read(&mut chunk) {
+                                if n == 0 || ff_stdin.write_all(&chunk[..n]).is_err() {
+                                    break;
+                                }
+                            }
+                            let _ = ff_stdin.flush();
+                            break;
+                        }
+                        let since = *idle_since.get_or_insert_with(Instant::now);
+                        if since.elapsed() > Duration::from_secs(25) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(15));
+                    }
+                    Err(_) => break,
+                }
+            }
+            drop(ff_stdin);
+        });
+
+        // Phase 3B: Read decoded `s16le` PCM frames from `ff_stdout` -> `SharedPcmBuffer`
         let mut raw = [0u8; 16_384];
         let mut carry: Option<u8> = None;
         let mut total_pcm_bytes: usize = 0;
@@ -1248,7 +1460,7 @@ pub async fn start_live_ytdlp_stream(
                     }
                     if !aligned.is_empty() {
                         total_pcm_bytes += aligned.len();
-                        if !buf_writer.push_s16le_bytes(&aligned) {
+                        if !buf_coord.push_s16le_bytes(&aligned) {
                             break;
                         }
                     }
@@ -1257,57 +1469,101 @@ pub async fn start_live_ytdlp_stream(
             }
         }
 
-        let aborted = buf_writer.is_aborted();
+        let _ = feeder_handle.join();
+        let aborted = buf_coord.is_aborted();
         let err_msg = if total_pcm_bytes == 0 && !aborted {
-            let joined = err_reader
-                .lock()
-                .map(|g| g.join(" || "))
-                .unwrap_or_default();
+            let lines = err_coord.lock().map(|g| g.clone()).unwrap_or_default();
             append_diag_log(&format!(
-                "live stream failed (target={}): {}",
-                target_for_log, joined
+                "live stream decode produced 0 PCM bytes (target={}): {}",
+                target_for_log,
+                lines.join(" || ")
             ));
-            if joined.contains("not a bot") || joined.contains("Sign in to confirm") {
-                Some("YouTube rejected cookies/IP (refresh youtube_cookies.txt in Incognito)".to_string())
-            } else if joined.is_empty() {
-                Some("Stream closed before sending audio (check V2Ray proxy)".to_string())
-            } else {
-                Some(joined.chars().take(140).collect())
-            }
+            Some(summarize_stream_error(
+                &lines,
+                "FFmpeg produced 0 audio samples from stream",
+            ))
         } else {
             None
         };
 
-        buf_writer.finish(err_msg);
+        buf_coord.finish(err_msg);
 
-        // Finalize simultaneous MP3 cache file if full stream completed without user aborting
-        if !aborted && total_pcm_bytes > 44_100 && is_valid_audio_file(&cache_tmp) {
-            let _ = std::fs::remove_file(&cache_final);
-            if std::fs::rename(&cache_tmp, &cache_final).is_ok() {
-                let _ = enforce_dir_size_limit(
-                    &cache_dir_owned,
-                    cache_limit_mb,
-                    Some(cache_final.as_path()),
-                );
+        // Phase 4: Finalize completed download into `stream_cache/<track_id>_yt.*` for 0ms replays
+        if !aborted && total_pcm_bytes > 44_100 && is_valid_audio_file(&raw_path) {
+            if is_decodable(&raw_path) {
+                let ext = raw_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("m4a");
+                let final_direct = cache_dir_owned.join(format!("{track_id_owned}_yt.{ext}"));
+                let _ = std::fs::remove_file(&final_direct);
+                if std::fs::rename(&raw_path, &final_direct).is_ok() {
+                    let _ = enforce_dir_size_limit(
+                        &cache_dir_owned,
+                        cache_limit_mb,
+                        Some(final_direct.as_path()),
+                    );
+                }
             } else {
-                let _ = std::fs::remove_file(&cache_tmp);
+                let conv_tmp = cache_dir_owned.join(format!("{raw_stem_owned}_conv.mp3"));
+                let final_mp3 = cache_dir_owned.join(format!("{track_id_owned}_yt.mp3"));
+                let mut conv = Command::new(&ffmpeg_bin_owned);
+                apply_no_window(&mut conv);
+                let ok = conv
+                    .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+                    .arg(&raw_path)
+                    .args(["-vn", "-c:a", "libmp3lame", "-q:a", "2"])
+                    .arg(&conv_tmp)
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                if ok && is_valid_audio_file(&conv_tmp) && is_decodable(&conv_tmp) {
+                    let _ = std::fs::remove_file(&final_mp3);
+                    if std::fs::rename(&conv_tmp, &final_mp3).is_ok() {
+                        let _ = enforce_dir_size_limit(
+                            &cache_dir_owned,
+                            cache_limit_mb,
+                            Some(final_mp3.as_path()),
+                        );
+                    }
+                }
             }
-        } else {
-            let _ = std::fs::remove_file(&cache_tmp);
         }
+        cleanup_raw_stem_files(&cache_dir_owned, &raw_stem_owned);
     });
 
-    // Wait only until ~0.28 seconds of PCM samples (~25,000 samples) arrive — then start playing immediately!
+    // Start playing as soon as just 0.20 seconds (17,640 stereo samples) of PCM arrives!
     let prebuffer_buf = Arc::clone(&pcm_buf);
     let prebuffer_res = tokio::task::spawn_blocking(move || {
-        prebuffer_buf.wait_for_prebuffer(24_696, Duration::from_secs(32))
+        prebuffer_buf.wait_for_prebuffer(17_640, Duration::from_secs(40))
     })
     .await
     .map_err(|e| AppError::Spotify(format!("Stream task error: {e}")))?;
 
     if let Err(msg) = prebuffer_res {
+        let partial_bytes = find_growing_stream_file(cache_dir, &raw_stem)
+            .map(|(_, len)| len)
+            .unwrap_or(0);
+        let lines = err_log.lock().map(|g| g.clone()).unwrap_or_default();
         pcm_buf.abort_and_kill();
-        return Err(AppError::Spotify(format!("Live stream failed: {msg}")));
+        cleanup_raw_stem_files(cache_dir, &raw_stem);
+        let detail = if lines.is_empty() {
+            format!("{msg} (downloaded={partial_bytes}B)")
+        } else {
+            format!(
+                "{msg} ({})",
+                summarize_stream_error(&lines, &format!("downloaded={partial_bytes}B"))
+            )
+        };
+        append_diag_log(&format!(
+            "live stream prebuffer error (target={}, partial={}B, proxy={:?}): {} || stderr=[{}]",
+            target,
+            partial_bytes,
+            proxy_arg,
+            msg,
+            lines.join(" || ")
+        ));
+        return Err(AppError::Spotify(format!("Live stream failed: {detail}")));
     }
 
     Ok((pcm_buf, format!("{provider_label} · {}", track.name)))
@@ -1339,6 +1595,7 @@ pub async fn download_verified_audio_to_dir(
     })?;
 
     let _ = std::fs::create_dir_all(dest_dir);
+    let ytdlp_cache = ytdlp_persistent_cache_dir();
     let seq = YTDLP_SEQ.fetch_add(1, Ordering::Relaxed);
     let temp_prefix = format!("{file_prefix}_ytdlp_t{seq}");
     let out_tmpl = dest_dir
@@ -1346,14 +1603,14 @@ pub async fn download_verified_audio_to_dir(
         .to_string_lossy()
         .to_string();
 
-    let target = if yt_source_id.is_empty() {
+    let target = if is_valid_youtube_video_id(yt_source_id) {
+        format!("https://www.youtube.com/watch?v={yt_source_id}")
+    } else {
         format!(
             "ytsearch1:{} - {} official audio",
             track.artists.join(" "),
             track.name
         )
-    } else {
-        format!("https://www.youtube.com/watch?v={yt_source_id}")
     };
 
     let proxy_arg = proxy.effective_cli_proxy_arg();
@@ -1372,6 +1629,7 @@ pub async fn download_verified_audio_to_dir(
             "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio",
             "--concurrent-fragments",
             "4",
+            "--hls-prefer-native",
             "-x",
             "--audio-format",
             "mp3",
@@ -1380,18 +1638,23 @@ pub async fn download_verified_audio_to_dir(
             "-o",
             &out_tmpl,
             "--no-playlist",
-            "--no-warnings",
+            "--no-progress",
             "--no-part",
             "--no-check-certificates",
-            "--no-cache-dir",
             "--socket-timeout",
             "15",
             "--retries",
             "2",
         ]);
+        cmd.arg("--cache-dir").arg(&ytdlp_cache);
         cmd.arg("--ffmpeg-location").arg(&ffmpeg_bin);
         if let Some(ref deno) = deno_opt {
-            cmd.args(["--js-runtimes", &format!("deno:{}", deno.display())]);
+            cmd.args([
+                "--js-runtimes",
+                &format!("deno:{}", deno.display()),
+                "--remote-components",
+                "ejs:github",
+            ]);
         }
         if let Some(ref p) = proxy_arg {
             cmd.args(["--proxy", p]);
@@ -1625,7 +1888,7 @@ pub async fn run_audio_diagnostics(
             let ttfa_ms = t0.elapsed().as_millis() as u64;
             buf.abort_and_kill();
             results.push(EngineDiagnostic {
-                engine: "Live Stream Engine (yt-dlp + FFmpeg Pipe)".to_string(),
+                engine: "Live Stream Engine (yt-dlp + FFmpeg)".to_string(),
                 ok: true,
                 latency_ms: ttfa_ms,
                 detail: format!("Time-to-First-Audio: {ttfa_ms} ms ({label})"),
@@ -1633,7 +1896,7 @@ pub async fn run_audio_diagnostics(
         }
         Err(e) => {
             results.push(EngineDiagnostic {
-                engine: "Live Stream Engine (yt-dlp + FFmpeg Pipe)".to_string(),
+                engine: "Live Stream Engine (yt-dlp + FFmpeg)".to_string(),
                 ok: false,
                 latency_ms: t0.elapsed().as_millis() as u64,
                 detail: e.to_string(),
@@ -1648,6 +1911,31 @@ pub async fn run_audio_diagnostics(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validates_youtube_ids_and_growing_stream_files() {
+        assert!(is_valid_youtube_video_id("fHI8X4OXluQ"));
+        assert!(is_valid_youtube_video_id("pgMvSMIgz1E"));
+        assert!(!is_valid_youtube_video_id(""));
+        assert!(!is_valid_youtube_video_id("soundcloud:12345678"));
+        assert!(!is_valid_youtube_video_id("12345"));
+
+        let tmp = std::env::temp_dir().join(format!("rp_grow_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let stem = "track123_raw_t1";
+        std::fs::write(tmp.join(format!("{stem}.m4a-Frag1")), vec![0u8; 40_000]).unwrap();
+        std::fs::write(tmp.join(format!("{stem}.m4a.ytdl")), b"{}").unwrap();
+        assert!(find_growing_stream_file(&tmp, stem).is_none());
+
+        std::fs::write(tmp.join(format!("{stem}.m4a")), vec![1u8; 30_000]).unwrap();
+        let found = find_growing_stream_file(&tmp, stem).expect("should find growing .m4a");
+        assert_eq!(found.1, 30_000);
+
+        cleanup_raw_stem_files(&tmp, stem);
+        assert!(find_growing_stream_file(&tmp, stem).is_none());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 
     #[test]
     fn validates_real_audio_magic_and_rejects_html_json() {

@@ -4,8 +4,8 @@ use crate::audio::queue::{QueueSnapshot, RepeatMode};
 use crate::audio::source::{
     build_full_diagnostic_report, clear_stream_cache_dir, download_verified_audio_to_dir,
     fast_resolve_youtube_id, get_audio_tools_status, install_or_repair_audio_tools, is_decodable,
-    is_valid_audio_file, mime_to_ext, run_audio_diagnostics, search_candidates,
-    start_live_ytdlp_stream, AudioCandidate, AudioToolsStatus, EngineDiagnostic,
+    is_valid_audio_file, is_valid_youtube_video_id, mime_to_ext, run_audio_diagnostics,
+    search_candidates, start_live_ytdlp_stream, AudioCandidate, AudioToolsStatus, EngineDiagnostic,
 };
 use crate::config::{app_data_dir, AppSettings};
 use crate::db::{CacheStats, SavedTrackMatch};
@@ -73,8 +73,11 @@ fn find_cached_track_file(cache_dir: &Path, spotify_id: &str) -> Option<std::pat
             .map(|n| {
                 n.starts_with(&prefix)
                     && !n.ends_with(".part")
+                    && !n.ends_with(".ytdl")
                     && !n.contains("_ytdlp_t")
                     && !n.contains("_stream_t")
+                    && !n.contains("_raw_t")
+                    && !n.contains("-Frag")
             })
             .unwrap_or(false);
         if matches {
@@ -118,7 +121,8 @@ fn spawn_background_next_precache(state: &AppState, current_id: &str) {
         .get_track_match(&next.id)
         .ok()
         .flatten()
-        .map(|m| m.source_id);
+        .map(|m| m.source_id)
+        .filter(|id| is_valid_youtube_video_id(id));
 
     tokio::spawn(async move {
         // Wait 5s so the active live stream finishes buffering at full bandwidth first
@@ -215,8 +219,14 @@ async fn stream_track_into_player(
         }
     }
 
-    // 3. Real-time Live Streaming (`yt-dlp | ffmpeg -> rodio` — plays as soon as ~0.3s of audio arrives!)
-    let saved_match = state.db.get_track_match(&track.id)?;
+    // 3. Real-time Live Streaming (`yt-dlp` growing file -> `ffmpeg` -> `rodio`)
+    let mut saved_match = state.db.get_track_match(&track.id)?;
+    if let Some(ref saved) = saved_match {
+        if !is_valid_youtube_video_id(&saved.source_id) {
+            let _ = state.db.delete_auto_track_match(&track.id);
+            saved_match = None;
+        }
+    }
     let mut fresh_candidate: Option<AudioCandidate> = None;
 
     let source_id = if let Some(ref saved) = saved_match {
