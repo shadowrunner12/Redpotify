@@ -849,18 +849,41 @@ pub fn spawn_background_engine_warmup() {
     });
 }
 
+fn current_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn ytdlp_checked_marker_path() -> PathBuf {
+    app_data_dir().join("bin").join("ytdlp_checked_at.txt")
+}
+
+fn is_ytdlp_check_stale(marker_path: &Path, now_secs: u64) -> bool {
+    let Ok(raw) = std::fs::read_to_string(marker_path) else {
+        return true;
+    };
+    let Ok(last_ts) = raw.trim().parse::<u64>() else {
+        return true;
+    };
+    now_secs.saturating_sub(last_ts) >= 7 * 24 * 3600
+}
+
+fn write_ytdlp_checked_marker() {
+    let path = ytdlp_checked_marker_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, current_unix_secs().to_string());
+}
+
 async fn ensure_ytdlp_binary(client: &Client) -> Option<PathBuf> {
     if let Some(existing) = find_ytdlp_binary() {
         // On Windows, silently upgrade once from single-file `yt-dlp.exe` to fast unpacked `yt-dlp_win.zip`
-        // (or refresh if older than 7 days) without EVER blocking current playback!
+        // (or refresh if our local check marker is older than 7 days) without EVER blocking current playback!
         let needs_unpacked = cfg!(windows) && !is_ytdlp_unpacked(&existing);
-        let is_stale = existing
-            .metadata()
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.elapsed().ok())
-            .map(|age| age >= Duration::from_secs(7 * 24 * 3600))
-            .unwrap_or(false);
+        let is_stale = is_ytdlp_check_stale(&ytdlp_checked_marker_path(), current_unix_secs());
         if needs_unpacked || is_stale {
             static UPDATE_STARTED: std::sync::atomic::AtomicBool =
                 std::sync::atomic::AtomicBool::new(false);
@@ -917,6 +940,7 @@ async fn download_ytdlp(client: &Client) -> Option<PathBuf> {
                             .await
                             .unwrap_or(false);
                             if ok {
+                                write_ytdlp_checked_marker();
                                 append_diag_log("Installed fast unpacked yt-dlp_win bundle");
                                 return Some(ytdlp_unpacked_path());
                             }
@@ -962,6 +986,7 @@ async fn download_ytdlp(client: &Client) -> Option<PathBuf> {
         let _ = std::fs::remove_file(&tmp);
         return None;
     }
+    write_ytdlp_checked_marker();
     Some(dest)
 }
 
@@ -1343,6 +1368,7 @@ struct CachedStreamUrl {
     headers: Vec<(String, String)>,
     cookies: Option<String>,
     content_length: Option<u64>,
+    available_at: Option<f64>,
     cached_at: Instant,
 }
 
@@ -1606,21 +1632,76 @@ fn format_cookie_header_from_ytdlp_json(raw: &str) -> Option<String> {
     }
 }
 
+/// Load matching YouTube/Google Cookie header from the user's prepared `youtube_cookies.txt` file
+/// when `yt-dlp -j` omits the top-level `"cookies"` field.
+fn load_matching_cookie_header_from_file() -> Option<String> {
+    let (cookie_path, _) = prepare_and_inspect_youtube_cookies();
+    let path = cookie_path?;
+    let content = std::fs::read_to_string(path).ok()?;
+    format_cookie_header_from_ytdlp_json(&content)
+}
+
+fn current_unix_secs_f64() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+/// Returns how long to wait until YouTube's `available_at` timestamp (capped at 15s) if still in the future.
+fn remaining_available_at_wait(available_at: Option<f64>, now_secs: f64) -> Option<Duration> {
+    let ts = available_at?;
+    let delta = ts - now_secs;
+    if delta > 0.05 && delta <= 15.0 {
+        Some(Duration::from_secs_f64(delta + 0.15))
+    } else {
+        None
+    }
+}
+
 fn apply_stream_headers(
     mut req: reqwest::RequestBuilder,
     stream: &CachedStreamUrl,
     range_header: Option<&str>,
 ) -> reqwest::RequestBuilder {
+    // Match Python urllib / yt-dlp HTTP/1.1 transport so googlevideo.com does not reject HTTP/2 mismatches.
+    req = req.version(reqwest::Version::HTTP_11);
+    let mut has_origin = false;
+    let mut has_referer = false;
+    let mut has_cookie = false;
     for (k, v) in &stream.headers {
         let lower = k.to_ascii_lowercase();
         // Skip hop-by-hop or conflicting headers managed by reqwest
-        if lower == "host" || lower == "content-length" || lower == "accept-encoding" || lower == "range" {
+        if lower == "host"
+            || lower == "content-length"
+            || lower == "accept-encoding"
+            || lower == "range"
+        {
             continue;
+        }
+        if lower == "origin" {
+            has_origin = true;
+        } else if lower == "referer" {
+            has_referer = true;
+        } else if lower == "cookie" {
+            has_cookie = true;
         }
         req = req.header(k.as_str(), v.as_str());
     }
-    if let Some(ref c) = stream.cookies {
-        req = req.header("Cookie", c.as_str());
+    let is_yt_cdn =
+        stream.url.contains("googlevideo.com") || stream.url.contains("youtube.com");
+    if is_yt_cdn {
+        if !has_origin {
+            req = req.header("Origin", "https://www.youtube.com");
+        }
+        if !has_referer {
+            req = req.header("Referer", "https://www.youtube.com/");
+        }
+    }
+    if !has_cookie {
+        if let Some(ref c) = stream.cookies {
+            req = req.header("Cookie", c.as_str());
+        }
     }
     if let Some(r) = range_header {
         req = req.header("Range", r);
@@ -1646,6 +1727,7 @@ async fn resolve_direct_audio_url(
     auth_args: Vec<String>,
 ) -> Result<(CachedStreamUrl, String, String), String> {
     let ytdlp_cache = ytdlp_persistent_cache_dir();
+    let uses_cookie_auth = auth_args.iter().any(|a| a.starts_with("--cookies"));
     let out = tokio::task::spawn_blocking(move || {
         let mut cmd = Command::new(&ytdlp_bin);
         apply_no_window(&mut cmd);
@@ -1659,6 +1741,7 @@ async fn resolve_direct_audio_url(
             "--no-playlist",
             "--no-progress",
             "--no-download",
+            "--no-check-formats",
             "-j",
             "--no-check-certificates",
             "--socket-timeout",
@@ -1725,11 +1808,19 @@ async fn resolve_direct_audio_url(
                     let cookies = val
                         .get("cookies")
                         .and_then(Value::as_str)
-                        .and_then(format_cookie_header_from_ytdlp_json);
+                        .and_then(format_cookie_header_from_ytdlp_json)
+                        .or_else(|| {
+                            if uses_cookie_auth {
+                                load_matching_cookie_header_from_file()
+                            } else {
+                                None
+                            }
+                        });
                     let content_length = val
                         .get("filesize")
                         .or_else(|| val.get("filesize_approx"))
                         .and_then(Value::as_u64);
+                    let available_at = val.get("available_at").and_then(Value::as_f64);
                     return Ok((
                         CachedStreamUrl {
                             url: url.to_string(),
@@ -1738,6 +1829,7 @@ async fn resolve_direct_audio_url(
                             headers,
                             cookies,
                             content_length,
+                            available_at,
                             cached_at: Instant::now(),
                         },
                         vid_id,
@@ -1773,9 +1865,98 @@ async fn resolve_direct_audio_url(
 
 const DIRECT_CHUNK_SIZE: u64 = 1_048_576; // 1 MB sequential Range requests (bypasses CDN adaptive 403/throttling)
 
+/// Sends `Range: bytes=0-` over HTTP/1.1 with cookies + Origin/Referer; if CDN responds 403, retries with 1 MB chunked Range.
+async fn send_direct_range_probe(
+    client: &Client,
+    stream: &CachedStreamUrl,
+) -> Result<(reqwest::Response, bool), (u16, Option<u16>, String)> {
+    let full_req = apply_stream_headers(
+        client.get(&stream.url).timeout(Duration::from_secs(240)),
+        stream,
+        Some("bytes=0-"),
+    );
+    match tokio::time::timeout(Duration::from_secs(10), full_req.send()).await {
+        Ok(Ok(r)) if r.status().is_success() => Ok((r, false)),
+        Ok(Ok(r)) if r.status().as_u16() == 403 => {
+            let end0 = DIRECT_CHUNK_SIZE - 1;
+            let range_str = format!("bytes=0-{end0}");
+            let chunk_req = apply_stream_headers(
+                client.get(&stream.url).timeout(Duration::from_secs(60)),
+                stream,
+                Some(&range_str),
+            );
+            match tokio::time::timeout(Duration::from_secs(10), chunk_req.send()).await {
+                Ok(Ok(r2)) if r2.status().is_success() => Ok((r2, true)),
+                Ok(Ok(r2)) => Err((
+                    403,
+                    Some(r2.status().as_u16()),
+                    format!("HTTP {}", r2.status().as_u16()),
+                )),
+                Ok(Err(e)) => Err((403, None, format!("Direct CDN chunked error: {e}"))),
+                Err(_) => Err((403, None, "Direct CDN chunked request timed out".to_string())),
+            }
+        }
+        Ok(Ok(r)) => {
+            let code = r.status().as_u16();
+            Err((code, None, format!("Direct CDN returned HTTP {code}")))
+        }
+        Ok(Err(e)) => Err((0, None, format!("Direct CDN error: {e}"))),
+        Err(_) => Err((0, None, "Direct CDN connection timed out".to_string())),
+    }
+}
+
+/// Opens a direct HTTP/1.1 stream (full Range or 1 MB chunked), waiting for YouTube's `available_at`
+/// timestamp only if an immediate probe returns 403 (saves a second `yt-dlp` process spawn!).
+async fn open_direct_stream_response(
+    client: &Client,
+    stream: &CachedStreamUrl,
+) -> AppResult<(reqwest::Response, bool, u64)> {
+    let mut waited_ms: u64 = 0;
+    let first_err = match send_direct_range_probe(client, stream).await {
+        Ok((resp, chunked)) => return Ok((resp, chunked, 0)),
+        Err(err) => err,
+    };
+
+    if first_err.0 == 403 {
+        if let Some(wait_dur) = remaining_available_at_wait(stream.available_at, current_unix_secs_f64()) {
+            waited_ms = wait_dur.as_millis() as u64;
+            tokio::time::sleep(wait_dur).await;
+            match send_direct_range_probe(client, stream).await {
+                Ok((resp, chunked)) => return Ok((resp, chunked, waited_ms)),
+                Err(retry_err) => {
+                    let hdr_names: Vec<&str> =
+                        stream.headers.iter().map(|(k, _)| k.as_str()).collect();
+                    return Err(AppError::Spotify(format!(
+                        "Direct CDN returned HTTP {} (full={}, chunked={:?}, waited={}ms, has_cookie={}, http=1.1, hdrs={hdr_names:?})",
+                        retry_err.1.unwrap_or(retry_err.0),
+                        retry_err.0,
+                        retry_err.1,
+                        waited_ms,
+                        stream.cookies.is_some()
+                    )));
+                }
+            }
+        }
+    }
+
+    let hdr_names: Vec<&str> = stream.headers.iter().map(|(k, _)| k.as_str()).collect();
+    let avail_delta = stream
+        .available_at
+        .map(|ts| format!("{:+.1}s", ts - current_unix_secs_f64()))
+        .unwrap_or_else(|| "none".to_string());
+    Err(AppError::Spotify(format!(
+        "{} (full={}, chunked={:?}, avail={avail_delta}, waited={}ms, has_cookie={}, http=1.1, hdrs={hdr_names:?})",
+        first_err.2,
+        first_err.0,
+        first_err.1,
+        waited_ms,
+        stream.cookies.is_some()
+    )))
+}
+
 /// Zero-polling direct HTTP live streaming via Rust's warm pooled `reqwest` client into `ffmpeg stdin`.
-/// Sends full `yt-dlp` `http_headers`, matching `Cookie`, and `Range` requests (automatically switching from
-/// `bytes=0-` to chunked 1 MB `Range: bytes=start-end` if the CDN returns 403 on unbounded requests).
+/// Sends full `yt-dlp` `http_headers`, `Origin`/`Referer`, matching `Cookie`, HTTP/1.1, and `Range` requests
+/// (automatically waiting for `available_at` if set & 403 occurs, and falling back to 1 MB chunked Range).
 #[allow(clippy::too_many_arguments)]
 async fn start_direct_reqwest_stream(
     client: &Client,
@@ -1789,49 +1970,7 @@ async fn start_direct_reqwest_stream(
     resolve_ms: u64,
     mode_tag: &str,
 ) -> AppResult<(Arc<SharedPcmBuffer>, String)> {
-    // Attempt 1: Full Range `bytes=0-` (single persistent HTTP connection)
-    let full_req = apply_stream_headers(
-        client.get(&stream.url).timeout(Duration::from_secs(240)),
-        stream,
-        Some("bytes=0-"),
-    );
-    let mut chunked_mode = false;
-    let first_resp = match tokio::time::timeout(Duration::from_secs(10), full_req.send()).await {
-        Ok(Ok(r)) if r.status().is_success() => r,
-        Ok(Ok(r)) if r.status().as_u16() == 403 => {
-            // Attempt 2: Chunked 1 MB Range `bytes=0-1048575` (same URL, zero re-extraction!)
-            chunked_mode = true;
-            let end0 = DIRECT_CHUNK_SIZE - 1;
-            let range_str = format!("bytes=0-{end0}");
-            let chunk_req = apply_stream_headers(
-                client.get(&stream.url).timeout(Duration::from_secs(60)),
-                stream,
-                Some(&range_str),
-            );
-            let r2 = tokio::time::timeout(Duration::from_secs(10), chunk_req.send())
-                .await
-                .map_err(|_| AppError::Spotify("Direct CDN chunked request timed out".to_string()))?
-                .map_err(|e| AppError::Spotify(format!("Direct CDN chunked error: {e}")))?;
-            if !r2.status().is_success() {
-                let hdr_names: Vec<&str> = stream.headers.iter().map(|(k, _)| k.as_str()).collect();
-                return Err(AppError::Spotify(format!(
-                    "Direct CDN returned HTTP {} (full=403, chunked={}, has_cookie={}, hdrs={hdr_names:?})",
-                    r2.status().as_u16(),
-                    r2.status().as_u16(),
-                    stream.cookies.is_some()
-                )));
-            }
-            r2
-        }
-        Ok(Ok(r)) => {
-            return Err(AppError::Spotify(format!(
-                "Direct CDN returned HTTP {}",
-                r.status().as_u16()
-            )));
-        }
-        Ok(Err(e)) => return Err(AppError::Spotify(format!("Direct CDN error: {e}"))),
-        Err(_) => return Err(AppError::Spotify("Direct CDN connection timed out".to_string())),
-    };
+    let (first_resp, chunked_mode, waited_ms) = open_direct_stream_response(client, stream).await?;
 
     let first_byte_ms = t0.elapsed().as_millis() as u64;
     let total_expected = first_resp
@@ -1944,10 +2083,15 @@ async fn start_direct_reqwest_stream(
 
     let first_pcm_ms = t0.elapsed().as_millis() as u64;
     let range_tag = if chunked_mode { "Chunked" } else { "Range" };
+    let wait_note = if waited_ms > 0 {
+        format!(", wait={waited_ms}ms")
+    } else {
+        String::new()
+    };
     Ok((
         pcm_buf,
         format!(
-            "Live Stream · {mode_tag}+{range_tag} [resolve={resolve_ms}ms, cdn={first_byte_ms}ms, pcm={first_pcm_ms}ms] · {}",
+            "Live Stream · {mode_tag}+{range_tag} [resolve={resolve_ms}ms{wait_note}, cdn={first_byte_ms}ms, pcm={first_pcm_ms}ms] · {}",
             track.name
         ),
     ))
@@ -2378,6 +2522,131 @@ pub async fn start_live_ytdlp_stream(
 
 // ---------- Single Fast File Downloader (Offline Downloads & Next-Track Pre-Cache) ----------
 
+/// Downloads a resolved direct stream URL directly via pooled `reqwest` (HTTP/1.1 + cookies + Origin/Referer + Range).
+async fn download_direct_reqwest_to_file(
+    client: &Client,
+    stream: &CachedStreamUrl,
+    dest_path: &Path,
+) -> AppResult<u64> {
+    let (first_resp, chunked_mode, _waited) = open_direct_stream_response(client, stream).await?;
+    let total_expected = first_resp
+        .headers()
+        .get("content-range")
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_total_from_content_range)
+        .or(stream.content_length);
+
+    let mut file = File::create(dest_path)
+        .map_err(|e| AppError::Spotify(format!("Cannot create download file: {e}")))?;
+    let mut resp = first_resp;
+    let mut downloaded: u64 = 0;
+
+    loop {
+        while let Ok(Some(chunk)) = resp.chunk().await {
+            downloaded += chunk.len() as u64;
+            file.write_all(&chunk)
+                .map_err(|e| AppError::Spotify(format!("Download write error: {e}")))?;
+        }
+        if !chunked_mode {
+            break;
+        }
+        if let Some(total) = total_expected {
+            if downloaded >= total {
+                break;
+            }
+        }
+        let end = total_expected
+            .map(|t| (downloaded + DIRECT_CHUNK_SIZE - 1).min(t.saturating_sub(1)))
+            .unwrap_or(downloaded + DIRECT_CHUNK_SIZE - 1);
+        let range_str = format!("bytes={downloaded}-{end}");
+        let next_req = apply_stream_headers(
+            client.get(&stream.url).timeout(Duration::from_secs(45)),
+            stream,
+            Some(&range_str),
+        );
+        match next_req.send().await {
+            Ok(r) if r.status().as_u16() == 416 => break,
+            Ok(r) if r.status().is_success() => resp = r,
+            _ => return Err(AppError::Spotify("Direct chunked download interrupted".to_string())),
+        }
+    }
+    let _ = file.flush();
+    Ok(downloaded)
+}
+
+fn finalize_downloaded_file(
+    prod_path: &Path,
+    dest_dir: &Path,
+    temp_prefix: &str,
+    file_prefix: &str,
+    track: &SpotifyTrack,
+    yt_source_id: &str,
+) -> Option<AppResult<(ResolvedStream, PathBuf, u64)>> {
+    if is_valid_audio_file(prod_path) && is_decodable(prod_path) {
+        let ext = prod_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("m4a")
+            .to_ascii_lowercase();
+        let size = std::fs::metadata(prod_path).map(|m| m.len()).unwrap_or(0);
+        let final_path = dest_dir.join(format!("{file_prefix}_yt.{ext}"));
+        let _ = std::fs::remove_file(&final_path);
+        if let Err(e) = std::fs::rename(prod_path, &final_path) {
+            return Some(Err(AppError::Spotify(format!("File move error: {e}"))));
+        }
+        return Some(Ok((
+            ResolvedStream {
+                url: String::new(),
+                provider: "yt-dlp".to_string(),
+                source_id: yt_source_id.to_string(),
+                title: track.name.clone(),
+                mime_type: mime_to_ext(&ext).to_string(),
+                user_agent: None,
+            },
+            final_path,
+            size,
+        )));
+    }
+    if is_valid_audio_file(prod_path) {
+        if let Some(ff) = find_ffmpeg_binary() {
+            let conv_tmp = dest_dir.join(format!("{temp_prefix}_conv.mp3"));
+            let mut conv = Command::new(ff);
+            apply_no_window(&mut conv);
+            let ok = conv
+                .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+                .arg(prod_path)
+                .args(["-vn", "-c:a", "libmp3lame", "-q:a", "2"])
+                .arg(&conv_tmp)
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if ok && is_valid_audio_file(&conv_tmp) && is_decodable(&conv_tmp) {
+                let size = std::fs::metadata(&conv_tmp).map(|m| m.len()).unwrap_or(0);
+                let final_path = dest_dir.join(format!("{file_prefix}_yt.mp3"));
+                let _ = std::fs::remove_file(&final_path);
+                let _ = std::fs::remove_file(prod_path);
+                if let Err(e) = std::fs::rename(&conv_tmp, &final_path) {
+                    return Some(Err(AppError::Spotify(format!("File move error: {e}"))));
+                }
+                return Some(Ok((
+                    ResolvedStream {
+                        url: String::new(),
+                        provider: "yt-dlp".to_string(),
+                        source_id: yt_source_id.to_string(),
+                        title: track.name.clone(),
+                        mime_type: "audio/mpeg".to_string(),
+                        user_agent: None,
+                    },
+                    final_path,
+                    size,
+                )));
+            }
+            let _ = std::fs::remove_file(&conv_tmp);
+        }
+    }
+    None
+}
+
 /// Download and mux a single track directly to disk using the single fast `yt-dlp + FFmpeg` engine
 /// (used for Offline Downloads and silent background Next-Track Pre-Caching).
 #[allow(clippy::too_many_arguments)]
@@ -2423,7 +2692,70 @@ pub async fn download_verified_audio_to_dir(
     let proxy_arg = proxy.effective_cli_proxy_arg();
     let deno_opt = find_deno_binary();
     let (_, auth_args) = build_ytdlp_auth_args();
+
+    // Fast path 1: Cached URL (0ms extraction) -> direct HTTP/1.1 download
+    if let Some(cached) = url_cache_get(yt_source_id) {
+        if !cached.protocol.contains("m3u8") {
+            let dl_tmp = dest_dir.join(format!("{temp_prefix}.{}", cached.ext));
+            if download_direct_reqwest_to_file(client, &cached, &dl_tmp).await.is_ok() {
+                if let Some(res) = finalize_downloaded_file(
+                    &dl_tmp,
+                    dest_dir,
+                    &temp_prefix,
+                    file_prefix,
+                    track,
+                    yt_source_id,
+                ) {
+                    return res;
+                }
+            }
+            let _ = std::fs::remove_file(&dl_tmp);
+            url_cache_remove(yt_source_id);
+        }
+    }
+
+    // Fast path 2: Single `yt-dlp -j` resolve -> direct HTTP/1.1 download (reusing info.json on fallback!)
+    let mut saved_info_json: Option<PathBuf> = None;
+    if let Ok((stream, resolved_vid, raw_json)) = resolve_direct_audio_url(
+        ytdlp_bin.clone(),
+        target.clone(),
+        proxy_arg.clone(),
+        deno_opt.clone(),
+        auth_args.clone(),
+    )
+    .await
+    {
+        let cache_key = if is_valid_youtube_video_id(yt_source_id) {
+            yt_source_id
+        } else {
+            &resolved_vid
+        };
+        if !stream.protocol.contains("m3u8") {
+            let dl_tmp = dest_dir.join(format!("{temp_prefix}.{}", stream.ext));
+            if download_direct_reqwest_to_file(client, &stream, &dl_tmp).await.is_ok() {
+                url_cache_put(cache_key, stream);
+                if let Some(res) = finalize_downloaded_file(
+                    &dl_tmp,
+                    dest_dir,
+                    &temp_prefix,
+                    file_prefix,
+                    track,
+                    yt_source_id,
+                ) {
+                    return res;
+                }
+            }
+            let _ = std::fs::remove_file(&dl_tmp);
+        }
+        let info_path = dest_dir.join(format!("{temp_prefix}.info.json"));
+        if std::fs::write(&info_path, raw_json.as_bytes()).is_ok() {
+            saved_info_json = Some(info_path);
+        }
+    }
+
+    // Fallback: `yt-dlp` download (reusing `--load-info-json` so we never extract twice!)
     let target_for_cmd = target.clone();
+    let info_for_cmd = saved_info_json.clone();
 
     let out = tokio::task::spawn_blocking(move || {
         let mut cmd = Command::new(ytdlp_bin);
@@ -2470,12 +2802,20 @@ pub async fn download_verified_audio_to_dir(
         for a in auth_args {
             cmd.arg(a);
         }
-        cmd.arg(target_for_cmd);
+        if let Some(ref info_path) = info_for_cmd {
+            cmd.arg("--load-info-json").arg(info_path);
+        } else {
+            cmd.arg(target_for_cmd);
+        }
         cmd.output()
     })
     .await
     .map_err(|e| AppError::Spotify(format!("Download task error: {e}")))?
     .map_err(|e| AppError::Spotify(format!("yt-dlp execution error: {e}")))?;
+
+    if let Some(ref info_path) = saved_info_json {
+        let _ = std::fs::remove_file(info_path);
+    }
 
     let produced: Vec<PathBuf> = std::fs::read_dir(dest_dir)
         .ok()
@@ -2487,7 +2827,7 @@ pub async fn download_verified_audio_to_dir(
             p.is_file()
                 && p.file_name()
                     .and_then(|n| n.to_str())
-                    .map(|n| n.starts_with(&temp_prefix))
+                    .map(|n| n.starts_with(&temp_prefix) && !n.ends_with(".json"))
                     .unwrap_or(false)
         })
         .collect();
@@ -2833,6 +3173,7 @@ mod tests {
                 headers: vec![("User-Agent".to_string(), "test".to_string())],
                 cookies: None,
                 content_length: Some(3_000_000),
+                available_at: None,
                 cached_at: Instant::now(),
             },
         );
@@ -2842,6 +3183,66 @@ mod tests {
         );
         url_cache_remove(vid);
         assert!(url_cache_get(vid).is_none());
+    }
+
+    #[test]
+    fn parses_netscape_cookies_marker_staleness_available_at_and_headers() {
+        let netscape = "\
+# Netscape HTTP Cookie File
+.youtube.com\tTRUE\t/\tTRUE\t1900000000\tSID\tvalue1
+#HttpOnly_.google.com\tTRUE\t/\tTRUE\t1900000000\t__Secure-1PSID\tvalue2
+.example.com\tTRUE\t/\tTRUE\t1900000000\tOTHER\tskip_me
+";
+        assert_eq!(
+            format_cookie_header_from_ytdlp_json(netscape),
+            Some("SID=value1; __Secure-1PSID=value2".to_string())
+        );
+
+        let marker = std::env::temp_dir().join(format!("rp_ytdlp_marker_{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&marker);
+        assert!(is_ytdlp_check_stale(&marker, 1_000_000));
+        std::fs::write(&marker, "1000000").unwrap();
+        assert!(!is_ytdlp_check_stale(&marker, 1_000_000 + 3600));
+        assert!(is_ytdlp_check_stale(&marker, 1_000_000 + 7 * 24 * 3600));
+        let _ = std::fs::remove_file(&marker);
+
+        assert!(remaining_available_at_wait(Some(100.0), 100.0).is_none());
+        assert!(remaining_available_at_wait(Some(95.0), 100.0).is_none());
+        let w = remaining_available_at_wait(Some(106.0), 100.0).expect("should wait ~6.15s");
+        assert!(w.as_secs_f64() > 6.0 && w.as_secs_f64() < 6.5);
+        assert!(remaining_available_at_wait(Some(160.0), 100.0).is_none());
+
+        let client = Client::new();
+        let stream = CachedStreamUrl {
+            url: "https://rr1---sn-test.googlevideo.com/videoplayback".to_string(),
+            ext: "webm".to_string(),
+            protocol: "https".to_string(),
+            headers: vec![("User-Agent".to_string(), "Mozilla/5.0".to_string())],
+            cookies: Some("SID=abc".to_string()),
+            content_length: None,
+            available_at: None,
+            cached_at: Instant::now(),
+        };
+        let req = apply_stream_headers(client.get(&stream.url), &stream, Some("bytes=0-"))
+            .build()
+            .expect("should build request");
+        assert_eq!(req.version(), reqwest::Version::HTTP_11);
+        assert_eq!(
+            req.headers().get("origin").and_then(|v| v.to_str().ok()),
+            Some("https://www.youtube.com")
+        );
+        assert_eq!(
+            req.headers().get("referer").and_then(|v| v.to_str().ok()),
+            Some("https://www.youtube.com/")
+        );
+        assert_eq!(
+            req.headers().get("cookie").and_then(|v| v.to_str().ok()),
+            Some("SID=abc")
+        );
+        assert_eq!(
+            req.headers().get("range").and_then(|v| v.to_str().ok()),
+            Some("bytes=0-")
+        );
     }
 
     #[test]
