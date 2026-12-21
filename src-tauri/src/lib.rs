@@ -59,9 +59,16 @@ fn persist_window_state(app: &tauri::AppHandle, window: &tauri::Window) {
     let _ = state.db.save_window_state(&ws);
 }
 
+thread_local! {
+    pub static SUPPRESS_PANIC_LOG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn install_crash_logger() {
     let log_path = app_data_dir().join("crash.log");
     std::panic::set_hook(Box::new(move |info| {
+        if SUPPRESS_PANIC_LOG.with(|f| f.get()) {
+            return;
+        }
         if let Some(dir) = log_path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }

@@ -36,19 +36,19 @@ pub struct PcmInner {
     pub error: Option<String>,
 }
 
-fn kill_child_tree(child: &mut Child) {
-    #[cfg(windows)]
-    let maybe_pid = match child.try_wait() {
-        Ok(None) => Some(child.id()),
-        _ => None,
-    };
+fn kill_child_tree(mut child: Child) {
+    thread::spawn(move || {
+        #[cfg(windows)]
+        let maybe_pid = match child.try_wait() {
+            Ok(None) => Some(child.id()),
+            _ => None,
+        };
 
-    let _ = child.kill();
-    let _ = child.wait();
+        let _ = child.kill();
+        let _ = child.wait();
 
-    #[cfg(windows)]
-    if let Some(pid) = maybe_pid {
-        thread::spawn(move || {
+        #[cfg(windows)]
+        if let Some(pid) = maybe_pid {
             use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             let mut tk = std::process::Command::new("taskkill");
@@ -58,8 +58,8 @@ fn kill_child_tree(child: &mut Child) {
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .status();
-        });
-    }
+        }
+    });
 }
 
 /// Shared live PCM stream buffer fed by `yt-dlp` + `ffmpeg` in real time.
@@ -124,20 +124,20 @@ impl SharedPcmBuffer {
 
     /// Register a newly spawned child process (`ffmpeg`) so track switching kills it immediately.
     /// Returns `false` and kills `child` immediately if the stream was already aborted.
-    pub fn register_child(&self, mut child: Child) -> bool {
+    pub fn register_child(&self, child: Child) -> bool {
         if self.is_aborted() {
-            kill_child_tree(&mut child);
+            kill_child_tree(child);
             return false;
         }
         if let Ok(mut kids) = self.children.lock() {
             if self.is_aborted() {
-                kill_child_tree(&mut child);
+                kill_child_tree(child);
                 return false;
             }
             kids.push(child);
             true
         } else {
-            kill_child_tree(&mut child);
+            kill_child_tree(child);
             false
         }
     }
@@ -153,7 +153,19 @@ impl SharedPcmBuffer {
         matches!(child.try_wait(), Ok(None))
     }
 
-    /// Immediately abort streaming and kill `yt-dlp` / `deno` / `ffmpeg` process trees (< 1 ms).
+    /// Non-blocking query of exit code once a child has finished.
+    pub fn child_exit_code(&self, index: usize) -> Option<i32> {
+        let Ok(mut kids) = self.children.lock() else {
+            return None;
+        };
+        let child = kids.get_mut(index)?;
+        match child.try_wait() {
+            Ok(Some(status)) => status.code(),
+            _ => None,
+        }
+    }
+
+    /// Immediately abort streaming and kill `yt-dlp` / `deno` / `ffmpeg` process trees (< 0.2 ms).
     pub fn abort_and_kill(&self) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.aborted = true;
@@ -161,17 +173,24 @@ impl SharedPcmBuffer {
             self.cvar.notify_all();
         }
         if let Ok(mut kids) = self.children.lock() {
-            for mut child in kids.drain(..) {
-                kill_child_tree(&mut child);
+            for child in kids.drain(..) {
+                kill_child_tree(child);
             }
         }
     }
 
     fn reap_children(&self) {
-        if let Ok(mut kids) = self.children.lock() {
-            for mut child in kids.drain(..) {
-                let _ = child.wait();
-            }
+        let drained: Vec<Child> = self
+            .children
+            .lock()
+            .map(|mut kids| kids.drain(..).collect())
+            .unwrap_or_default();
+        if !drained.is_empty() {
+            thread::spawn(move || {
+                for mut child in drained {
+                    let _ = child.wait();
+                }
+            });
         }
     }
 

@@ -67,6 +67,8 @@ jobs:
           if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
             NEW_VER=$(node scripts/version-manager.mjs "$INPUT_BUMP_TYPE" "$INPUT_CUSTOM_VERSION")
             echo "version=$NEW_VER" >> "$GITHUB_OUTPUT"
+            echo "release_tag=v$NEW_VER" >> "$GITHUB_OUTPUT"
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
             echo "Managed Release Version: v$NEW_VER"
 
             if [[ -n "$(git status --porcelain)" ]]; then
@@ -76,9 +78,21 @@ jobs:
             fi
           else
             TAG_VER="${GITHUB_REF_NAME#v}"
-            NEW_VER=$(node scripts/version-manager.mjs "custom" "$TAG_VER")
+            if [[ "$TAG_VER" =~ ^([0-9]+\.[0-9]+\.[0-9]+)\.[0-9]+$ ]]; then
+              BASE_VER="${BASH_REMATCH[1]}"
+              IS_PRE="true"
+            elif [[ "$TAG_VER" == *-* ]]; then
+              BASE_VER="${TAG_VER%%-*}"
+              IS_PRE="true"
+            else
+              BASE_VER="$TAG_VER"
+              IS_PRE="false"
+            fi
+            NEW_VER=$(node scripts/version-manager.mjs "custom" "$BASE_VER")
             echo "version=$NEW_VER" >> "$GITHUB_OUTPUT"
-            echo "Tag Release Version: v$NEW_VER"
+            echo "release_tag=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+            echo "prerelease=$IS_PRE" >> "$GITHUB_OUTPUT"
+            echo "Tag Release: $GITHUB_REF_NAME (binary version: $NEW_VER, prerelease: $IS_PRE)"
           fi
 
       - name: Setup Rust stable toolchain
@@ -103,8 +117,8 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          tagName: 'v__VERSION__'
-          releaseName: 'Redpotify v__VERSION__'
+          tagName: ${{ steps.version_mgr.outputs.release_tag }}
+          releaseName: 'Redpotify ${{ steps.version_mgr.outputs.release_tag }}'
           releaseBody: ${{ inputs.release_notes || 'Automated Windows 11 release build for Redpotify.' }}
           releaseDraft: false
-          prerelease: false
+          prerelease: ${{ steps.version_mgr.outputs.prerelease == 'true' }}
