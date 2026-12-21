@@ -331,6 +331,11 @@ export async function clearStreamCache(): Promise<number> {
   return invoke<number>('clear_stream_cache');
 }
 
+export async function getStreamCachedIds(): Promise<string[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<string[]>('get_stream_cached_ids');
+}
+
 export async function diagnoseAudioEngines(): Promise<EngineDiagnostic[]> {
   if (!isTauriRuntime()) return [];
   return invoke<EngineDiagnostic[]>('diagnose_audio_engines');

@@ -6,14 +6,32 @@
   color-scheme: dark;
   --rp-red: #E50914;
   --rp-black: #000000;
-  --rp-base: #0B0B0D;
-  --rp-surface: #141418;
+  --rp-base: #121212;
+  --rp-surface: #181818;
   --rp-text: #FFFFFF;
 }
 
 * {
   scrollbar-width: thin;
-  scrollbar-color: #2c2c34 transparent;
+  scrollbar-color: rgba(255, 255, 255, 0.22) transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background-color: rgba(255, 255, 255, 0.2);
+  border-radius: 999px;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background-color: rgba(255, 255, 255, 0.38);
 }
 
 .low-spec *,
@@ -31,4 +49,42 @@
 .no-scrollbar {
   -ms-overflow-style: none;
   scrollbar-width: none;
+}
+
+@keyframes eq-bounce {
+  0%, 100% {
+    height: 30%;
+  }
+  50% {
+    height: 100%;
+  }
+}
+
+.eq-bars {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 13px;
+  width: 14px;
+}
+
+.eq-bars span {
+  display: block;
+  width: 3px;
+  border-radius: 1px;
+  background-color: #E50914;
+  animation: eq-bounce 0.85s ease-in-out infinite;
+}
+
+.eq-bars span:nth-child(2) {
+  animation-delay: -0.35s;
+}
+
+.eq-bars span:nth-child(3) {
+  animation-delay: -0.6s;
+}
+
+.eq-bars.paused span {
+  animation: none;
+  height: 35%;
 }

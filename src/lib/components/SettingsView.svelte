@@ -369,7 +369,7 @@
           class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-rp-red hover:bg-rp-redHover disabled:opacity-60 text-xs font-semibold text-white"
         >
           <RefreshCw class="w-3.5 h-3.5 {runningDiag ? 'animate-spin' : ''}" />
-          {runningDiag ? 'Testing All Engines...' : 'Run Audio Diagnostics'}
+          {runningDiag ? 'Benchmarking Stream...' : 'Run Speed Test'}
         </button>
         <button
           type="button"
@@ -382,7 +382,7 @@
       </div>
     </div>
     <p class="text-xs text-rp-muted">
-      Verifies <span class="text-white font-mono">yt-dlp</span>, <span class="text-white font-mono">deno</span>, <span class="text-white font-mono">ffmpeg</span> (required for DASH M4A & Opus), YouTube cookies, and tests every audio engine over your V2Ray/proxy.
+      Verifies the single fast live streaming engine (<span class="text-white font-mono">yt-dlp</span> + <span class="text-white font-mono">deno</span> + <span class="text-white font-mono">ffmpeg</span>), YouTube cookies, and measures Time-to-First-Audio over your V2Ray/proxy.
     </p>
 
     {#if toolsStatus}

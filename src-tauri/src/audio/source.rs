@@ -150,7 +150,28 @@ pub fn is_valid_youtube_video_id(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// Remove leftover `.part`/`_tmp`/`_raw_t` files and any corrupt or undecodable files in `stream_cache` on startup.
+/// Fast header-only check that rejects WebM/Opus and un-remuxed `ftypdash` files without running Symphonia.
+pub fn is_fast_playable_header(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if meta.len() <= 4096 {
+        return false;
+    }
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 32];
+    let Ok(n) = f.read(&mut header) else {
+        return false;
+    };
+    if n < 12 || !is_valid_audio_magic(&header[..n]) {
+        return false;
+    }
+    header[0..4] != [0x1A, 0x45, 0xDF, 0xA3] && &header[4..12] != b"ftypdash"
+}
+
+/// Remove leftover `.part`/`_tmp`/`_raw_t` files and any corrupt files in `stream_cache` on startup.
 pub fn cleanup_corrupt_stream_cache() {
     let cache_dir = app_data_dir().join("stream_cache");
     let Ok(entries) = std::fs::read_dir(&cache_dir) else {
@@ -171,7 +192,7 @@ pub fn cleanup_corrupt_stream_cache() {
             || fname.contains("_stream_t")
             || fname.contains("_raw_t")
             || fname.contains("-Frag");
-        if is_temp || !is_valid_audio_file(&path) || !is_decodable(&path) {
+        if is_temp || !is_fast_playable_header(&path) {
             let _ = std::fs::remove_file(&path);
         }
     }
@@ -504,16 +525,17 @@ async fn search_innertube(client: &Client, query: &str) -> Vec<AudioCandidate> {
     Vec::new()
 }
 
-/// Fast (< 2.5s) video ID lookup before streaming. If InnerTube search is slow or blocked,
+/// Fast (< 1.2s) video ID lookup before streaming. If InnerTube search is slow or blocked,
 /// returns `None` immediately so `yt-dlp` resolves `ytsearch1:` inline without wasting time.
 pub async fn fast_resolve_youtube_id(
     client: &Client,
     track: &SpotifyTrack,
 ) -> Option<AudioCandidate> {
     let query = format!("{} - {} official audio", track.artists.join(" "), track.name);
-    let mut items = tokio::time::timeout(Duration::from_millis(2400), search_innertube(client, &query))
-        .await
-        .unwrap_or_default();
+    let mut items =
+        tokio::time::timeout(Duration::from_millis(1200), search_innertube(client, &query))
+            .await
+            .unwrap_or_default();
     if items.is_empty() {
         return None;
     }
@@ -708,23 +730,56 @@ fn find_file_recursive(dir: &Path, target_name: &str) -> Option<PathBuf> {
     None
 }
 
+/// Warm up `yt-dlp.exe` and `ffmpeg.exe` in a low-priority background thread on app launch
+/// so Windows Defender & the OS page cache are already warm before the first track click or diagnostic run.
+pub fn spawn_background_engine_warmup() {
+    thread::spawn(|| {
+        if let Some(ytdlp) = find_ytdlp_binary() {
+            let mut cmd = Command::new(ytdlp);
+            apply_no_window(&mut cmd);
+            let _ = cmd
+                .arg("--version")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        if let Some(ff) = find_ffmpeg_binary() {
+            let mut cmd = Command::new(ff);
+            apply_no_window(&mut cmd);
+            let _ = cmd
+                .arg("-version")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    });
+}
+
 async fn ensure_ytdlp_binary(client: &Client) -> Option<PathBuf> {
-    let managed = ytdlp_managed_path();
-    let fresh = managed
-        .metadata()
-        .ok()
-        .filter(|m| m.len() > 1_000_000)
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.elapsed().ok())
-        .map(|age| age < Duration::from_secs(5 * 24 * 3600))
-        .unwrap_or(false);
-    if fresh {
-        return Some(managed);
+    if let Some(existing) = find_ytdlp_binary() {
+        // Never block playback waiting to download an update if a working yt-dlp binary exists.
+        let is_stale = existing
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.elapsed().ok())
+            .map(|age| age >= Duration::from_secs(7 * 24 * 3600))
+            .unwrap_or(false);
+        if is_stale {
+            static UPDATE_STARTED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !UPDATE_STARTED.swap(true, Ordering::SeqCst) {
+                let c = client.clone();
+                tokio::spawn(async move {
+                    let _ = download_ytdlp(&c).await;
+                });
+            }
+        }
+        return Some(existing);
     }
-    if let Some(path) = download_ytdlp(client).await {
-        return Some(path);
-    }
-    find_ytdlp_binary()
+    download_ytdlp(client).await
 }
 
 async fn download_ytdlp(client: &Client) -> Option<PathBuf> {
@@ -1192,21 +1247,27 @@ pub async fn start_live_ytdlp_stream(
     yt_cmd.args([
         "-f",
         "bestaudio[ext=webm]/bestaudio[acodec=opus]/bestaudio[ext=m4a]/bestaudio",
+        "--force-ipv4",
         "--concurrent-fragments",
         "1",
         "--hls-prefer-native",
         "--no-playlist",
+        "--no-warnings",
         "--no-progress",
         "--no-part",
         "--fixup",
         "never",
         "--no-check-certificates",
         "--buffer-size",
-        "16K",
+        "32K",
         "--socket-timeout",
-        "12",
+        "8",
         "--retries",
-        "2",
+        "1",
+        "--extractor-retries",
+        "1",
+        "--fragment-retries",
+        "1",
         "-o",
         &out_tmpl,
     ]);
@@ -1256,7 +1317,7 @@ pub async fn start_live_ytdlp_stream(
         });
     }
 
-    // Coordinator thread: tails `<raw_stem>.<ext>` as soon as >=24 KB arrives -> pipes into `ffmpeg` -> `SharedPcmBuffer`
+    // Coordinator thread: tails `<raw_stem>.<ext>` as soon as >=12 KB arrives -> pipes into `ffmpeg` -> `SharedPcmBuffer`
     let buf_coord = Arc::clone(&pcm_buf);
     let err_coord = Arc::clone(&err_log);
     let cache_dir_owned = cache_dir.to_path_buf();
@@ -1266,14 +1327,14 @@ pub async fn start_live_ytdlp_stream(
     let target_for_log = target.clone();
 
     thread::spawn(move || {
-        // Phase 1: Wait for first >=24 KB of sequential container header + audio packets
+        // Phase 1: Wait for first >=12 KB of sequential container header + audio packets
         let wait_start = Instant::now();
         let raw_path_opt: Option<PathBuf> = loop {
             if buf_coord.is_aborted() {
                 break None;
             }
             if let Some((path, len)) = find_growing_stream_file(&cache_dir_owned, &raw_stem_owned) {
-                if len >= 24_576 {
+                if len >= 12_288 {
                     break Some(path);
                 }
                 if !buf_coord.is_child_running(0) && len >= 4_096 {
@@ -1290,15 +1351,14 @@ pub async fn start_live_ytdlp_stream(
                 }
                 break None;
             }
-            if wait_start.elapsed() > Duration::from_secs(38) {
+            if wait_start.elapsed() > Duration::from_secs(35) {
                 break None;
             }
-            thread::sleep(Duration::from_millis(20));
+            thread::sleep(Duration::from_millis(10));
         };
 
         let Some(raw_path) = raw_path_opt else {
             if !buf_coord.is_aborted() {
-                // Brief pause so stderr reader flushes final ERROR line from yt-dlp
                 thread::sleep(Duration::from_millis(40));
                 let lines = err_coord.lock().map(|g| g.clone()).unwrap_or_default();
                 let msg = summarize_stream_error(
@@ -1318,12 +1378,12 @@ pub async fn start_live_ytdlp_stream(
 
         // Open growing file with shared read/write access (retry briefly in case Windows Defender scans file creation)
         let mut raw_file_opt = None;
-        for _ in 0..6 {
+        for _ in 0..8 {
             if let Ok(f) = File::open(&raw_path) {
                 raw_file_opt = Some(f);
                 break;
             }
-            thread::sleep(Duration::from_millis(15));
+            thread::sleep(Duration::from_millis(10));
         }
         let Some(mut raw_file) = raw_file_opt else {
             buf_coord.finish(Some("Could not open live audio stream buffer file".to_string()));
@@ -1331,7 +1391,7 @@ pub async fn start_live_ytdlp_stream(
             return;
         };
 
-        // Phase 2: Launch low-latency single-output FFmpeg PCM decoder (`pipe:0 -> s16le pipe:1`)
+        // Phase 2: Launch ultra-low-latency FFmpeg PCM decoder (`-probesize 16384 -analyzeduration 0`)
         let sr_str = STREAM_SAMPLE_RATE.to_string();
         let ch_str = STREAM_CHANNELS.to_string();
         let mut ff_cmd = Command::new(&ffmpeg_bin_owned);
@@ -1344,6 +1404,10 @@ pub async fn start_live_ytdlp_stream(
             "nobuffer",
             "-flags",
             "low_delay",
+            "-probesize",
+            "16384",
+            "-analyzeduration",
+            "0",
             "-i",
             "pipe:0",
             "-vn",
@@ -1420,7 +1484,6 @@ pub async fn start_live_ytdlp_stream(
                     }
                     Ok(_) => {
                         if !buf_for_feeder.is_child_running(0) {
-                            // Drain any final bytes written right before yt-dlp exited
                             while let Ok(n) = raw_file.read(&mut chunk) {
                                 if n == 0 || ff_stdin.write_all(&chunk[..n]).is_err() {
                                     break;
@@ -1430,10 +1493,10 @@ pub async fn start_live_ytdlp_stream(
                             break;
                         }
                         let since = *idle_since.get_or_insert_with(Instant::now);
-                        if since.elapsed() > Duration::from_secs(25) {
+                        if since.elapsed() > Duration::from_secs(20) {
                             break;
                         }
-                        thread::sleep(Duration::from_millis(15));
+                        thread::sleep(Duration::from_millis(10));
                     }
                     Err(_) => break,
                 }
@@ -1532,10 +1595,10 @@ pub async fn start_live_ytdlp_stream(
         cleanup_raw_stem_files(&cache_dir_owned, &raw_stem_owned);
     });
 
-    // Start playing as soon as just 0.20 seconds (17,640 stereo samples) of PCM arrives!
+    // Start playing as soon as just 0.10 seconds (8,820 stereo samples) of PCM arrives!
     let prebuffer_buf = Arc::clone(&pcm_buf);
     let prebuffer_res = tokio::task::spawn_blocking(move || {
-        prebuffer_buf.wait_for_prebuffer(17_640, Duration::from_secs(40))
+        prebuffer_buf.wait_for_prebuffer(8_820, Duration::from_secs(38))
     })
     .await
     .map_err(|e| AppError::Spotify(format!("Stream task error: {e}")))?;
@@ -1627,23 +1690,24 @@ pub async fn download_verified_audio_to_dir(
         cmd.args([
             "-f",
             "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio",
+            "--force-ipv4",
             "--concurrent-fragments",
             "4",
             "--hls-prefer-native",
-            "-x",
-            "--audio-format",
-            "mp3",
-            "--audio-quality",
-            "2",
             "-o",
             &out_tmpl,
             "--no-playlist",
+            "--no-warnings",
             "--no-progress",
             "--no-part",
             "--no-check-certificates",
             "--socket-timeout",
-            "15",
+            "10",
             "--retries",
+            "1",
+            "--extractor-retries",
+            "1",
+            "--fragment-retries",
             "2",
         ]);
         cmd.arg("--cache-dir").arg(&ytdlp_cache);
@@ -1686,9 +1750,15 @@ pub async fn download_verified_audio_to_dir(
 
     if out.status.success() {
         if let Some(prod_path) = produced.first() {
+            // Fast path: directly decodable M4A/MP3/OGG — zero CPU re-encoding!
             if is_valid_audio_file(prod_path) && is_decodable(prod_path) {
+                let ext = prod_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("m4a")
+                    .to_ascii_lowercase();
                 let size = std::fs::metadata(prod_path).map(|m| m.len()).unwrap_or(0);
-                let final_path = dest_dir.join(format!("{file_prefix}_yt.mp3"));
+                let final_path = dest_dir.join(format!("{file_prefix}_yt.{ext}"));
                 let _ = std::fs::remove_file(&final_path);
                 std::fs::rename(prod_path, &final_path)
                     .map_err(|e| AppError::Spotify(format!("File move error: {e}")))?;
@@ -1701,12 +1771,52 @@ pub async fn download_verified_audio_to_dir(
                         provider: "yt-dlp".to_string(),
                         source_id: yt_source_id.to_string(),
                         title: track.name.clone(),
-                        mime_type: "audio/mpeg".to_string(),
+                        mime_type: mime_to_ext(&ext).to_string(),
                         user_agent: None,
                     },
                     final_path,
                     size,
                 ));
+            }
+
+            // Fallback transcode only for WebM/Opus or raw DASH containers
+            if is_valid_audio_file(prod_path) {
+                if let Some(ff) = find_ffmpeg_binary() {
+                    let conv_tmp = dest_dir.join(format!("{temp_prefix}_conv.mp3"));
+                    let mut conv = Command::new(ff);
+                    apply_no_window(&mut conv);
+                    let ok = conv
+                        .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+                        .arg(prod_path)
+                        .args(["-vn", "-c:a", "libmp3lame", "-q:a", "2"])
+                        .arg(&conv_tmp)
+                        .status()
+                        .map(|s| s.success())
+                        .unwrap_or(false);
+                    if ok && is_valid_audio_file(&conv_tmp) && is_decodable(&conv_tmp) {
+                        let size = std::fs::metadata(&conv_tmp).map(|m| m.len()).unwrap_or(0);
+                        let final_path = dest_dir.join(format!("{file_prefix}_yt.mp3"));
+                        let _ = std::fs::remove_file(&final_path);
+                        for p in &produced {
+                            let _ = std::fs::remove_file(p);
+                        }
+                        std::fs::rename(&conv_tmp, &final_path)
+                            .map_err(|e| AppError::Spotify(format!("File move error: {e}")))?;
+                        return Ok((
+                            ResolvedStream {
+                                url: String::new(),
+                                provider: "yt-dlp".to_string(),
+                                source_id: yt_source_id.to_string(),
+                                title: track.name.clone(),
+                                mime_type: "audio/mpeg".to_string(),
+                                user_agent: None,
+                            },
+                            final_path,
+                            size,
+                        ));
+                    }
+                    let _ = std::fs::remove_file(&conv_tmp);
+                }
             }
         }
     }

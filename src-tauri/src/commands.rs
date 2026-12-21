@@ -4,7 +4,7 @@ use crate::audio::queue::{QueueSnapshot, RepeatMode};
 use crate::audio::source::{
     build_full_diagnostic_report, clear_stream_cache_dir, download_verified_audio_to_dir,
     fast_resolve_youtube_id, get_audio_tools_status, install_or_repair_audio_tools, is_decodable,
-    is_valid_audio_file, is_valid_youtube_video_id, mime_to_ext, run_audio_diagnostics,
+    is_fast_playable_header, is_valid_youtube_video_id, mime_to_ext, run_audio_diagnostics,
     search_candidates, start_live_ytdlp_stream, AudioCandidate, AudioToolsStatus, EngineDiagnostic,
 };
 use crate::config::{app_data_dir, AppSettings};
@@ -12,7 +12,7 @@ use crate::db::{CacheStats, SavedTrackMatch};
 use crate::downloads::{build_download_path, OfflineDownload};
 use crate::error::{AppError, AppResult};
 use crate::lyrics::{fetch_lrclib_lyrics, LyricsData};
-use crate::network::{build_http_client, test_connection, ProxyTarget, ProxyTestResult};
+use crate::network::{get_shared_http_client, test_connection, ProxyTarget, ProxyTestResult};
 use crate::spotify::auth::{exchange_sp_dc_for_token, is_token_expired};
 use crate::spotify::client::{
     fetch_album_tracks, fetch_home_feed, fetch_liked_songs, fetch_playlist_tracks, fetch_profile,
@@ -26,9 +26,11 @@ use crate::updater::{check_github_release, download_installer, UpdateInfo};
 use crate::AppState;
 use serde::Serialize;
 use std::path::Path;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tauri::{AppHandle, Manager, State, Url, WebviewUrl, WebviewWindowBuilder};
+
+static PRECACHE_GEN: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AppInfo {
@@ -43,7 +45,7 @@ async fn ensure_valid_session(
     state: &AppState,
 ) -> AppResult<(reqwest::Client, SpotifySession, AppSettings)> {
     let settings = state.db.load_settings()?;
-    let client = build_http_client(&settings.proxy, ProxyTarget::Spotify)?;
+    let client = get_shared_http_client(&settings.proxy, ProxyTarget::Spotify)?;
     let mut session = state
         .db
         .load_spotify_session()?
@@ -81,7 +83,7 @@ fn find_cached_track_file(cache_dir: &Path, spotify_id: &str) -> Option<std::pat
             })
             .unwrap_or(false);
         if matches {
-            if is_valid_audio_file(&p) && is_decodable(&p) {
+            if is_fast_playable_header(&p) {
                 return Some(p);
             }
             let _ = std::fs::remove_file(&p);
@@ -91,6 +93,7 @@ fn find_cached_track_file(cache_dir: &Path, spotify_id: &str) -> Option<std::pat
 }
 
 fn spawn_background_next_precache(state: &AppState, current_id: &str) {
+    let my_precache_gen = PRECACHE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     let next_track = state
         .queue
         .lock()
@@ -125,13 +128,17 @@ fn spawn_background_next_precache(state: &AppState, current_id: &str) {
         .filter(|id| is_valid_youtube_video_id(id));
 
     tokio::spawn(async move {
-        // Wait 5s so the active live stream finishes buffering at full bandwidth first
-        tokio::time::sleep(Duration::from_secs(5)).await;
+        // Short 1.5s head-start so the active live stream grabs initial bandwidth burst first;
+        // if the user skips to another song before then, PRECACHE_GEN cancels this stale prefetch.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        if PRECACHE_GEN.load(Ordering::SeqCst) != my_precache_gen {
+            return;
+        }
         let cache_dir = app_data_dir().join("stream_cache");
         if find_cached_track_file(&cache_dir, &next.id).is_some() {
             return;
         }
-        let Ok(client) = build_http_client(&settings.proxy, ProxyTarget::AudioSource) else {
+        let Ok(client) = get_shared_http_client(&settings.proxy, ProxyTarget::AudioSource) else {
             return;
         };
         let sid = match saved_id {
@@ -141,6 +148,9 @@ fn spawn_background_next_precache(state: &AppState, current_id: &str) {
                 .map(|c| c.source_id)
                 .unwrap_or_default(),
         };
+        if PRECACHE_GEN.load(Ordering::SeqCst) != my_precache_gen {
+            return;
+        }
         if let Ok((_, path, _)) = download_verified_audio_to_dir(
             &client,
             &next,
@@ -195,7 +205,7 @@ async fn stream_track_into_player(
     }
 
     let settings = state.db.load_settings()?;
-    let client = build_http_client(&settings.proxy, ProxyTarget::AudioSource)?;
+    let client = get_shared_http_client(&settings.proxy, ProxyTarget::AudioSource)?;
 
     let cache_dir = app_data_dir().join("stream_cache");
     std::fs::create_dir_all(&cache_dir)?;
@@ -434,7 +444,7 @@ pub async fn spotify_try_capture_login_cookie(
     };
 
     let settings = state.db.load_settings()?;
-    let client = build_http_client(&settings.proxy, ProxyTarget::Spotify)?;
+    let client = get_shared_http_client(&settings.proxy, ProxyTarget::Spotify)?;
     let mut session = exchange_sp_dc_for_token(&client, &sp_dc, &settings.spotify_endpoints).await?;
     if let Ok((uid, name, avatar)) = fetch_profile(&client, &session.access_token).await {
         session.user_id = uid;
@@ -458,7 +468,7 @@ pub async fn spotify_login_with_cookie(
     sp_dc: String,
 ) -> AppResult<SpotifyAuthStatus> {
     let settings = state.db.load_settings()?;
-    let client = build_http_client(&settings.proxy, ProxyTarget::Spotify)?;
+    let client = get_shared_http_client(&settings.proxy, ProxyTarget::Spotify)?;
     let mut session = exchange_sp_dc_for_token(&client, &sp_dc, &settings.spotify_endpoints).await?;
 
     if let Ok((uid, name, avatar)) = fetch_profile(&client, &session.access_token).await {
@@ -724,29 +734,53 @@ pub fn queue_get(state: State<'_, AppState>) -> QueueSnapshot {
 
 #[tauri::command]
 pub fn queue_add(state: State<'_, AppState>, track: SpotifyTrack) -> QueueSnapshot {
-    let mut q = state.queue.lock().expect("queue lock poisoned");
-    q.add_to_queue(track);
-    q.snapshot()
+    let (snap, cur_id) = {
+        let mut q = state.queue.lock().expect("queue lock poisoned");
+        q.add_to_queue(track);
+        (q.snapshot(), q.current_track().map(|t| t.id.clone()))
+    };
+    if let Some(id) = cur_id {
+        spawn_background_next_precache(&state, &id);
+    }
+    snap
 }
 
 #[tauri::command]
 pub fn queue_remove(state: State<'_, AppState>, index: usize) -> QueueSnapshot {
-    let mut q = state.queue.lock().expect("queue lock poisoned");
-    q.remove_at(index);
-    q.snapshot()
+    let (snap, cur_id) = {
+        let mut q = state.queue.lock().expect("queue lock poisoned");
+        q.remove_at(index);
+        (q.snapshot(), q.current_track().map(|t| t.id.clone()))
+    };
+    if let Some(id) = cur_id {
+        spawn_background_next_precache(&state, &id);
+    }
+    snap
 }
 
 #[tauri::command]
 pub fn queue_set_shuffle(state: State<'_, AppState>, enabled: bool) -> QueueSnapshot {
-    let mut q = state.queue.lock().expect("queue lock poisoned");
-    q.set_shuffle(enabled);
-    q.snapshot()
+    let (snap, cur_id) = {
+        let mut q = state.queue.lock().expect("queue lock poisoned");
+        q.set_shuffle(enabled);
+        (q.snapshot(), q.current_track().map(|t| t.id.clone()))
+    };
+    if let Some(id) = cur_id {
+        spawn_background_next_precache(&state, &id);
+    }
+    snap
 }
 
 #[tauri::command]
 pub fn queue_cycle_repeat(state: State<'_, AppState>) -> RepeatMode {
-    let mut q = state.queue.lock().expect("queue lock poisoned");
-    q.cycle_repeat()
+    let (mode, cur_id) = {
+        let mut q = state.queue.lock().expect("queue lock poisoned");
+        (q.cycle_repeat(), q.current_track().map(|t| t.id.clone()))
+    };
+    if let Some(id) = cur_id {
+        spawn_background_next_precache(&state, &id);
+    }
+    mode
 }
 
 #[tauri::command]
@@ -778,7 +812,7 @@ pub async fn audio_search_alternatives(
     track: SpotifyTrack,
 ) -> AppResult<Vec<AudioCandidate>> {
     let settings = state.db.load_settings()?;
-    let client = build_http_client(&settings.proxy, ProxyTarget::AudioSource)?;
+    let client = get_shared_http_client(&settings.proxy, ProxyTarget::AudioSource)?;
     search_candidates(&client, &track, &settings.proxy).await
 }
 
@@ -821,7 +855,7 @@ pub async fn lyrics_get(
         return Ok(Some(cached));
     }
     let settings = state.db.load_settings()?;
-    let client = build_http_client(&settings.proxy, ProxyTarget::AudioSource)?;
+    let client = get_shared_http_client(&settings.proxy, ProxyTarget::AudioSource)?;
     let artist = track.artists.first().map(String::as_str).unwrap_or("");
     let fetched =
         fetch_lrclib_lyrics(&client, &track.name, artist, &track.album_name, track.duration_ms)
@@ -841,7 +875,7 @@ pub async fn download_track(
     track: SpotifyTrack,
 ) -> AppResult<OfflineDownload> {
     let settings = state.db.load_settings()?;
-    let client = build_http_client(&settings.proxy, ProxyTarget::AudioSource)?;
+    let client = get_shared_http_client(&settings.proxy, ProxyTarget::AudioSource)?;
 
     let mut fresh_candidate: Option<AudioCandidate> = None;
     let (source_id, source_title) = if let Some(saved) = state.db.get_track_match(&track.id)? {
@@ -958,7 +992,7 @@ pub fn downloads_open_folder(state: State<'_, AppState>) -> AppResult<()> {
 #[tauri::command]
 pub async fn check_for_updates(state: State<'_, AppState>) -> AppResult<UpdateInfo> {
     let settings = state.db.load_settings()?;
-    let client = build_http_client(&settings.proxy, ProxyTarget::Spotify)?;
+    let client = get_shared_http_client(&settings.proxy, ProxyTarget::Spotify)?;
     check_github_release(&client, env!("CARGO_PKG_VERSION")).await
 }
 
@@ -970,7 +1004,7 @@ pub async fn install_update(
     asset_name: String,
 ) -> AppResult<()> {
     let settings = state.db.load_settings()?;
-    let client = build_http_client(&settings.proxy, ProxyTarget::Spotify)?;
+    let client = get_shared_http_client(&settings.proxy, ProxyTarget::Spotify)?;
     let installer_path = download_installer(&client, &download_url, &asset_name).await?;
 
     #[cfg(target_os = "windows")]
@@ -996,6 +1030,39 @@ pub async fn install_update(
 // ---------- Stream Cache, Audio Tools Repair & Diagnostics ----------
 
 #[tauri::command]
+pub fn get_stream_cached_ids() -> Vec<String> {
+    let cache_dir = app_data_dir().join("stream_cache");
+    let Ok(entries) = std::fs::read_dir(cache_dir) else {
+        return Vec::new();
+    };
+    let mut ids = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if fname.ends_with(".part")
+            || fname.ends_with(".ytdl")
+            || fname.contains("_ytdlp_t")
+            || fname.contains("_stream_t")
+            || fname.contains("_raw_t")
+            || fname.contains("-Frag")
+        {
+            continue;
+        }
+        if let Some((id, _)) = fname.split_once("_yt.") {
+            if is_fast_playable_header(&p) {
+                ids.push(id.to_string());
+            }
+        }
+    }
+    ids
+}
+
+#[tauri::command]
 pub fn clear_stream_cache() -> AppResult<u64> {
     clear_stream_cache_dir()
 }
@@ -1003,7 +1070,7 @@ pub fn clear_stream_cache() -> AppResult<u64> {
 #[tauri::command]
 pub async fn diagnose_audio_engines(state: State<'_, AppState>) -> AppResult<Vec<EngineDiagnostic>> {
     let settings = state.db.load_settings()?;
-    let client = build_http_client(&settings.proxy, ProxyTarget::AudioSource)?;
+    let client = get_shared_http_client(&settings.proxy, ProxyTarget::AudioSource)?;
     Ok(run_audio_diagnostics(&client, &settings.proxy, &settings.audio_quality).await)
 }
 
@@ -1016,7 +1083,7 @@ pub fn get_audio_tools_info(state: State<'_, AppState>) -> AppResult<AudioToolsS
 #[tauri::command]
 pub async fn repair_audio_tools(state: State<'_, AppState>) -> AppResult<AudioToolsStatus> {
     let settings = state.db.load_settings()?;
-    let client = build_http_client(&settings.proxy, ProxyTarget::AudioSource)?;
+    let client = get_shared_http_client(&settings.proxy, ProxyTarget::AudioSource)?;
     Ok(install_or_repair_audio_tools(&client, &settings.proxy).await)
 }
 

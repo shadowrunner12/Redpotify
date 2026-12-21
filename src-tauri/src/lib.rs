@@ -88,6 +88,7 @@ fn install_crash_logger() {
 pub fn run() {
     install_crash_logger();
     crate::audio::source::cleanup_corrupt_stream_cache();
+    crate::audio::source::spawn_background_engine_warmup();
     let db_path = app_data_dir().join("redpotify.db");
     let db = Database::open(&db_path).expect("failed to initialize Redpotify SQLite database");
 
@@ -241,6 +242,7 @@ pub fn run() {
             commands::check_for_updates,
             commands::install_update,
             commands::clear_stream_cache,
+            commands::get_stream_cached_ids,
             commands::diagnose_audio_engines,
             commands::get_audio_tools_info,
             commands::repair_audio_tools,

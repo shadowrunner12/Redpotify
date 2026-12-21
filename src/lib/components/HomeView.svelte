@@ -4,11 +4,8 @@
     Pause,
     Heart,
     RefreshCw,
-    Wifi,
-    LogIn,
     ChevronLeft,
     ChevronRight,
-    Search,
     Disc3,
   } from 'lucide-svelte';
   import type {
@@ -178,7 +175,7 @@
   <div
     class="bg-gradient-to-b {AMBIENT_GRADIENTS[hoveredAccentIdx % AMBIENT_GRADIENTS.length]} px-6 pt-4 pb-6 transition-colors duration-500"
   >
-    <!-- Top Filter Chips & Action Bar (Official Spotify Desktop Layout) -->
+    <!-- Top Filter Chips (Official Spotify Desktop Layout — Global Top Bar handles Search & Profile) -->
     <div class="flex flex-wrap items-center justify-between gap-3 mb-5">
       <div class="flex items-center gap-2">
         {#each [
@@ -199,65 +196,18 @@
         {/each}
       </div>
 
-      <div class="flex items-center gap-2">
+      {#if auth.logged_in}
         <button
           type="button"
-          onclick={() => onNavigate('search')}
-          class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-black/40 hover:bg-black/60 border border-white/10 text-xs text-rp-muted hover:text-white transition-colors"
-          title="Search Spotify (/)"
+          onclick={onRefresh}
+          disabled={loading}
+          class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-black/35 hover:bg-black/55 text-xs font-medium text-white/85 hover:text-white disabled:opacity-50 transition-colors"
+          title="Refresh Home Feed"
         >
-          <Search class="w-3.5 h-3.5" />
-          <span class="hidden sm:inline">Search</span>
+          <RefreshCw class="w-3.5 h-3.5 {loading ? 'animate-spin' : ''}" />
+          <span class="hidden sm:inline">Refresh</span>
         </button>
-
-        <button
-          type="button"
-          onclick={() => onNavigate('settings')}
-          class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-black/40 hover:bg-black/60 border border-white/10 text-xs font-medium text-white transition-colors"
-          title="Network & Proxy Settings"
-        >
-          <Wifi class="w-3.5 h-3.5 text-rp-red" />
-          <span>{proxyMode.toUpperCase()}</span>
-        </button>
-
-        {#if auth.logged_in}
-          <button
-            type="button"
-            onclick={onRefresh}
-            disabled={loading}
-            class="p-1.5 rounded-full bg-black/40 hover:bg-black/60 border border-white/10 text-white disabled:opacity-50 transition-colors"
-            title="Refresh Home Feed"
-          >
-            <RefreshCw class="w-3.5 h-3.5 {loading ? 'animate-spin' : ''}" />
-          </button>
-
-          <div
-            class="inline-flex items-center gap-2 pl-1 pr-3 py-1 rounded-full bg-black/50 border border-white/10 text-xs font-semibold text-white"
-          >
-            {#if auth.avatar_url}
-              <img
-                src={auth.avatar_url}
-                alt={auth.display_name ?? 'Profile'}
-                class="w-6 h-6 rounded-full object-cover"
-              />
-            {:else}
-              <div class="w-6 h-6 rounded-full bg-rp-red text-white flex items-center justify-center text-[11px] font-bold">
-                {(auth.display_name ?? auth.user_id ?? 'U').slice(0, 1).toUpperCase()}
-              </div>
-            {/if}
-            <span class="max-w-[120px] truncate">{auth.display_name ?? auth.user_id ?? 'Listener'}</span>
-          </div>
-        {:else}
-          <button
-            type="button"
-            onclick={onOpenLogin}
-            class="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-full bg-white hover:scale-105 text-black text-xs font-bold transition-transform"
-          >
-            <LogIn class="w-3.5 h-3.5" />
-            Log in
-          </button>
-        {/if}
-      </div>
+      {/if}
     </div>
 
     <!-- Greeting Title -->

@@ -2,6 +2,8 @@ use crate::config::{detect_system_proxy_url, normalize_remote_dns_proxy, ProxyCo
 use crate::error::{AppError, AppResult};
 use reqwest::{Client, Proxy};
 use serde::Serialize;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize)]
@@ -19,16 +21,61 @@ pub enum ProxyTarget {
     AudioSource,
 }
 
+fn client_cache_key(cfg: &ProxyConfig, target: ProxyTarget) -> String {
+    let sys = if cfg.mode == ProxyMode::System {
+        detect_system_proxy_url().unwrap_or_default()
+    } else {
+        String::new()
+    };
+    format!(
+        "{:?}|{:?}|{}|{}|{:?}|{:?}|{}|{:?}|{:?}|{}",
+        cfg.mode,
+        cfg.protocol,
+        cfg.host,
+        cfg.port,
+        cfg.username,
+        cfg.password,
+        cfg.split_proxy,
+        cfg.audio_proxy_url,
+        target,
+        sys
+    )
+}
+
+/// Returns a warm pooled `reqwest::Client` reusing TCP/TLS keep-alive connections across requests.
+pub fn get_shared_http_client(cfg: &ProxyConfig, target: ProxyTarget) -> AppResult<Client> {
+    static POOL: OnceLock<Mutex<HashMap<String, Client>>> = OnceLock::new();
+    let pool = POOL.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = client_cache_key(cfg, target);
+
+    if let Ok(guard) = pool.lock() {
+        if let Some(existing) = guard.get(&key) {
+            return Ok(existing.clone());
+        }
+    }
+
+    let built = build_http_client(cfg, target)?;
+    if let Ok(mut guard) = pool.lock() {
+        if guard.len() > 8 {
+            guard.clear();
+        }
+        guard.insert(key, built.clone());
+    }
+    Ok(built)
+}
+
 pub fn build_http_client(cfg: &ProxyConfig, target: ProxyTarget) -> AppResult<Client> {
     let mut builder = Client::builder()
-        .connect_timeout(Duration::from_secs(12))
+        .connect_timeout(Duration::from_secs(10))
         .read_timeout(Duration::from_secs(30))
+        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_max_idle_per_host(8)
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
 
     // Only apply a total-request timeout for fast Spotify metadata calls;
     // AudioSource downloads rely on connect_timeout + read_timeout so large files over VPN never abort mid-stream.
     if target == ProxyTarget::Spotify {
-        builder = builder.timeout(Duration::from_secs(20));
+        builder = builder.timeout(Duration::from_secs(18));
     }
 
     match cfg.mode {

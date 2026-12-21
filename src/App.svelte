@@ -1,5 +1,16 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
+  import {
+    ChevronLeft,
+    ChevronRight,
+    Home,
+    Search,
+    X,
+    Wifi,
+    Settings,
+    LogIn,
+    LogOut,
+  } from 'lucide-svelte';
   import Sidebar from './lib/components/Sidebar.svelte';
   import HomeView from './lib/components/HomeView.svelte';
   import SearchView from './lib/components/SearchView.svelte';
@@ -25,6 +36,7 @@
     getAppInfo,
     getCacheStats,
     getSettings,
+    getStreamCachedIds,
     lyricsGet,
     playerGetState,
     playerNext,
@@ -70,6 +82,11 @@
   } from './lib/types';
 
   let activeTab: NavTab = $state('home');
+  let navHistory: NavTab[] = $state(['home']);
+  let navPos = $state(0);
+  let searchQuery = $state('');
+  let searchInputEl: HTMLInputElement | undefined = $state();
+
   let settings: AppSettings | null = $state(null);
   let appInfo: AppInfo | null = $state(null);
   let cacheStats: CacheStats = $state({ cached_tracks: 0, offline_downloads: 0, db_size_bytes: 0 });
@@ -116,9 +133,39 @@
   let downloads: OfflineDownload[] = $state([]);
   let downloadingIds: Set<string> = $state(new Set());
   let downloadedIds = $derived(new Set(downloads.map((d) => d.spotify_id)));
+  let cachedIds: Set<string> = $state(new Set());
   let pollTimer: ReturnType<typeof setInterval> | null = null;
+  let cachePollTimer: ReturnType<typeof setInterval> | null = null;
   let keydownCleanup: (() => void) | null = null;
   let advancing = false;
+
+  function navigateTo(tab: NavTab) {
+    if (activeTab === tab) return;
+    navHistory = [...navHistory.slice(0, navPos + 1), tab];
+    navPos = navHistory.length - 1;
+    activeTab = tab;
+  }
+
+  function goBack() {
+    if (navPos <= 0) return;
+    navPos -= 1;
+    activeTab = navHistory[navPos];
+  }
+
+  function goForward() {
+    if (navPos >= navHistory.length - 1) return;
+    navPos += 1;
+    activeTab = navHistory[navPos];
+  }
+
+  async function refreshCachedIds() {
+    try {
+      const ids = await getStreamCachedIds();
+      cachedIds = new Set(ids);
+    } catch {
+      // ignore
+    }
+  }
 
   function showToast(msg: string) {
     toastMessage = msg;
@@ -324,8 +371,15 @@
     }
   }
 
+  async function handlePlayShuffle(list: SpotifyTrack[]) {
+    if (list.length === 0) return;
+    queue = await queueSetShuffle(true);
+    const pick = list[Math.floor(Math.random() * list.length)];
+    await playTrack(pick, list);
+  }
+
   async function openLikedSongs() {
-    activeTab = 'library';
+    navigateTo('library');
     activePlaylist = null;
     if (!auth.logged_in) {
       activeTracks = [];
@@ -344,7 +398,7 @@
   }
 
   async function openPlaylist(pl: SpotifyPlaylist) {
-    activeTab = 'playlist';
+    navigateTo('playlist');
     activePlaylist = pl;
     tracksLoading = true;
     tracksError = '';
@@ -359,7 +413,7 @@
   }
 
   async function openAlbumCard(card: HomeCard) {
-    activeTab = 'playlist';
+    navigateTo('playlist');
     activePlaylist = {
       id: card.id,
       name: card.title,
@@ -526,15 +580,19 @@
         e.preventDefault();
         await handlePrev();
       } else if (e.key.toLowerCase() === 'l') {
-        activeTab = activeTab === 'lyrics' ? 'home' : 'lyrics';
+        navigateTo(activeTab === 'lyrics' ? 'home' : 'lyrics');
       } else if (e.key.toLowerCase() === 'q') {
         queueOpen = !queueOpen;
       } else if (e.key === '/') {
         e.preventDefault();
-        activeTab = 'search';
+        navigateTo('search');
+        setTimeout(() => searchInputEl?.focus(), 0);
       }
     };
     window.addEventListener('keydown', onKeyDown);
+
+    await refreshCachedIds();
+    cachePollTimer = setInterval(refreshCachedIds, 4000);
 
     pollTimer = setInterval(async () => {
       const st = await playerGetState();
@@ -563,6 +621,7 @@
 
   onDestroy(() => {
     if (pollTimer) clearInterval(pollTimer);
+    if (cachePollTimer) clearInterval(cachePollTimer);
     (keydownCleanup as (() => void) | null)?.();
   });
 
@@ -574,20 +633,155 @@
 </script>
 
 <div class="h-screen w-screen flex flex-col bg-rp-black text-rp-text overflow-hidden">
+  <!-- Official Spotify Desktop Global Top Bar -->
+  <header class="h-14 shrink-0 bg-rp-black px-3 flex items-center justify-between gap-3 select-none">
+    <!-- Left: Brand + Back / Forward History -->
+    <div class="flex items-center gap-2 shrink-0">
+      <button
+        type="button"
+        onclick={() => navigateTo('home')}
+        class="p-1.5 rounded-full hover:bg-white/10 transition-colors"
+        title="Redpotify Home"
+      >
+        <img src="/logo.svg" alt="Redpotify" class="w-7 h-7" />
+      </button>
+
+      <div class="hidden sm:flex items-center gap-1 ml-1">
+        <button
+          type="button"
+          onclick={goBack}
+          disabled={navPos <= 0}
+          class="w-8 h-8 rounded-full bg-rp-surface hover:bg-rp-surfaceHover disabled:opacity-35 text-white flex items-center justify-center transition-colors"
+          title="Go back"
+        >
+          <ChevronLeft class="w-4 h-4" />
+        </button>
+        <button
+          type="button"
+          onclick={goForward}
+          disabled={navPos >= navHistory.length - 1}
+          class="w-8 h-8 rounded-full bg-rp-surface hover:bg-rp-surfaceHover disabled:opacity-35 text-white flex items-center justify-center transition-colors"
+          title="Go forward"
+        >
+          <ChevronRight class="w-4 h-4" />
+        </button>
+      </div>
+    </div>
+
+    <!-- Center: Home Icon + Spotify Live Search Pill -->
+    <div class="flex-1 max-w-[540px] flex items-center gap-2">
+      <button
+        type="button"
+        onclick={() => navigateTo('home')}
+        class="w-10 h-10 shrink-0 rounded-full flex items-center justify-center transition-colors
+          {activeTab === 'home' ? 'bg-[#282828] text-white' : 'bg-[#1f1f1f] hover:bg-[#2a2a2a] text-rp-muted hover:text-white'}"
+        title="Home"
+      >
+        <Home class="w-5 h-5" />
+      </button>
+
+      <div class="relative flex-1">
+        <Search class="w-4 h-4 text-rp-muted absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+        <input
+          bind:this={searchInputEl}
+          type="text"
+          bind:value={searchQuery}
+          onfocus={() => navigateTo('search')}
+          oninput={() => {
+            if (activeTab !== 'search') navigateTo('search');
+          }}
+          placeholder="What do you want to play?"
+          class="w-full h-10 rounded-full bg-[#1f1f1f] hover:bg-[#2a2a2a] focus:bg-[#2a2a2a] focus:ring-2 focus:ring-white/80 pl-10 pr-9 text-sm text-white placeholder:text-rp-muted outline-none transition-all"
+        />
+        {#if searchQuery}
+          <button
+            type="button"
+            onclick={() => {
+              searchQuery = '';
+              searchInputEl?.focus();
+            }}
+            class="absolute right-3 top-1/2 -translate-y-1/2 text-rp-muted hover:text-white"
+            title="Clear search"
+          >
+            <X class="w-4 h-4" />
+          </button>
+        {/if}
+      </div>
+    </div>
+
+    <!-- Right: Proxy Indicator, Settings & User Account Pill -->
+    <div class="flex items-center gap-2 shrink-0">
+      <button
+        type="button"
+        onclick={() => navigateTo('settings')}
+        class="hidden md:inline-flex items-center gap-1.5 h-8 px-3 rounded-full bg-[#1f1f1f] hover:bg-[#2a2a2a] text-[11px] font-semibold text-white transition-colors"
+        title="Network & Proxy Settings"
+      >
+        <Wifi class="w-3.5 h-3.5 text-rp-red" />
+        <span>{(settings?.proxy.mode ?? 'system').toUpperCase()}</span>
+      </button>
+
+      <button
+        type="button"
+        onclick={() => navigateTo('settings')}
+        class="w-8 h-8 rounded-full bg-[#1f1f1f] hover:bg-[#2a2a2a] text-rp-muted hover:text-white flex items-center justify-center transition-colors"
+        title="Settings"
+      >
+        <Settings class="w-4 h-4" />
+      </button>
+
+      {#if auth.logged_in}
+        <div class="flex items-center gap-1.5 pl-1 pr-2 h-9 rounded-full bg-[#1f1f1f]">
+          {#if auth.avatar_url}
+            <img
+              src={auth.avatar_url}
+              alt={auth.display_name ?? 'Profile'}
+              class="w-7 h-7 rounded-full object-cover"
+            />
+          {:else}
+            <div class="w-7 h-7 rounded-full bg-rp-red text-white flex items-center justify-center text-xs font-bold">
+              {(auth.display_name ?? auth.user_id ?? 'U').slice(0, 1).toUpperCase()}
+            </div>
+          {/if}
+          <span class="hidden lg:inline text-xs font-semibold text-white max-w-[100px] truncate">
+            {auth.display_name ?? auth.user_id ?? 'Listener'}
+          </span>
+          <button
+            type="button"
+            onclick={handleLogout}
+            title="Sign out"
+            class="p-1 text-rp-muted hover:text-white rounded-full transition-colors"
+          >
+            <LogOut class="w-3.5 h-3.5" />
+          </button>
+        </div>
+      {:else}
+        <button
+          type="button"
+          onclick={() => (loginModalOpen = true)}
+          class="inline-flex items-center gap-1.5 h-9 px-4 rounded-full bg-white hover:scale-105 text-black text-xs font-bold transition-transform"
+        >
+          <LogIn class="w-3.5 h-3.5" />
+          Log in
+        </button>
+      {/if}
+    </div>
+  </header>
+
   <div class="flex-1 flex min-h-0">
     <Sidebar
       {activeTab}
       selectedPlaylistId={activePlaylist?.id ?? null}
       {auth}
       {playlists}
-      onSelectTab={(tab) => (activeTab = tab)}
+      isPlaying={playback.is_playing}
+      onSelectTab={(tab) => navigateTo(tab)}
       onOpenPlaylist={openPlaylist}
       onOpenLiked={openLikedSongs}
       onOpenLogin={() => (loginModalOpen = true)}
-      onLogout={handleLogout}
     />
 
-    <main class="flex-1 bg-rp-base m-2 ml-0 rounded-lg overflow-y-auto p-6">
+    <main class="flex-1 bg-rp-base m-2 mt-0 rounded-lg overflow-y-auto p-6">
       {#if availableUpdate?.has_update}
         <div class="mb-4 rounded-xl bg-rp-red/20 border border-rp-red/60 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-white">
           <div>
@@ -642,14 +836,21 @@
           onTogglePlay={async () => {
             playback = await playerTogglePlay();
           }}
-          onNavigate={(tab) => (activeTab = tab)}
+          onNavigate={(tab) => navigateTo(tab)}
           onCardClick={handleHomeCardClick}
           onTrackContextMenu={openTrackContextMenu}
         />
       {:else if activeTab === 'search'}
         <SearchView
           {auth}
-          onPlayTrack={(t) => playTrack(t)}
+          query={searchQuery}
+          activeTrackId={currentTrack?.id ?? null}
+          isPlaying={playback.is_playing}
+          onQueryChange={(q) => (searchQuery = q)}
+          onPlayTrack={(t, ctx) => playTrack(t, ctx)}
+          onTogglePlay={async () => {
+            playback = await playerTogglePlay();
+          }}
           onToggleLike={handleToggleLike}
           onOpenPlaylist={openPlaylist}
           onOpenLogin={() => (loginModalOpen = true)}
@@ -662,11 +863,17 @@
           isLikedCollection={true}
           tracks={activeTracks}
           {downloadedIds}
+          {cachedIds}
           {downloadingIds}
           loading={tracksLoading}
           error={tracksError}
           activeTrackId={currentTrack?.id ?? null}
+          isPlaying={playback.is_playing}
           onPlayTrack={(t) => playTrack(t, activeTracks)}
+          onTogglePlay={async () => {
+            playback = await playerTogglePlay();
+          }}
+          onPlayShuffle={handlePlayShuffle}
           onToggleLike={handleToggleLike}
           onDownloadTrack={handleDownloadTrack}
           onContextMenu={openTrackContextMenu}
@@ -679,11 +886,17 @@
           coverUrl={activePlaylist.cover_url}
           tracks={activeTracks}
           {downloadedIds}
+          {cachedIds}
           {downloadingIds}
           loading={tracksLoading}
           error={tracksError}
           activeTrackId={currentTrack?.id ?? null}
+          isPlaying={playback.is_playing}
           onPlayTrack={(t) => playTrack(t, activeTracks)}
+          onTogglePlay={async () => {
+            playback = await playerTogglePlay();
+          }}
+          onPlayShuffle={handlePlayShuffle}
           onToggleLike={handleToggleLike}
           onDownloadTrack={handleDownloadTrack}
           onContextMenu={openTrackContextMenu}
@@ -702,6 +915,7 @@
           {cacheStats}
           {downloads}
           activeTrackId={currentTrack?.id ?? null}
+          isPlaying={playback.is_playing}
           onPlayOffline={handlePlayOffline}
           onDeleteOffline={handleDeleteOffline}
         />
@@ -719,6 +933,9 @@
     <QueueDrawer
       open={queueOpen}
       {queue}
+      {cachedIds}
+      {downloadedIds}
+      isPlaying={playback.is_playing}
       onClose={() => (queueOpen = false)}
       onJump={async (idx) => {
         const reqId = ++playReqId;
