@@ -1288,6 +1288,7 @@ fn find_growing_stream_file(dir: &Path, raw_stem: &str) -> Option<(PathBuf, u64)
             || fname.contains("-Frag")
             || fname.ends_with(".part")
             || fname.ends_with(".ytdl")
+            || fname.ends_with(".json")
             || fname.contains(".temp.")
         {
             continue;
@@ -1339,8 +1340,9 @@ struct CachedStreamUrl {
     url: String,
     ext: String,
     protocol: String,
-    user_agent: Option<String>,
-    referer: Option<String>,
+    headers: Vec<(String, String)>,
+    cookies: Option<String>,
+    content_length: Option<u64>,
     cached_at: Instant,
 }
 
@@ -1576,14 +1578,73 @@ fn spawn_pcm_stdout_reader(
     });
 }
 
+/// Parse `yt-dlp`'s `cookies` JSON string (which can be either a Netscape dump or HTTP `k=v; k2=v2`) into a clean Cookie header.
+fn format_cookie_header_from_ytdlp_json(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if !trimmed.contains('\n') && !trimmed.contains('\t') && trimmed.contains('=') {
+        return Some(trimmed.to_string());
+    }
+    let mut pairs = Vec::new();
+    for line in trimmed.lines() {
+        let l = line.trim();
+        if l.is_empty() || (l.starts_with('#') && !l.starts_with("#HttpOnly_")) {
+            continue;
+        }
+        let clean = l.strip_prefix("#HttpOnly_").unwrap_or(l);
+        let cols: Vec<&str> = clean.split('\t').collect();
+        if cols.len() >= 7 && (cols[0].contains("google") || cols[0].contains("youtube")) {
+            pairs.push(format!("{}={}", cols[5], cols[6]));
+        }
+    }
+    if pairs.is_empty() {
+        None
+    } else {
+        Some(pairs.join("; "))
+    }
+}
+
+fn apply_stream_headers(
+    mut req: reqwest::RequestBuilder,
+    stream: &CachedStreamUrl,
+    range_header: Option<&str>,
+) -> reqwest::RequestBuilder {
+    for (k, v) in &stream.headers {
+        let lower = k.to_ascii_lowercase();
+        // Skip hop-by-hop or conflicting headers managed by reqwest
+        if lower == "host" || lower == "content-length" || lower == "accept-encoding" || lower == "range" {
+            continue;
+        }
+        req = req.header(k.as_str(), v.as_str());
+    }
+    if let Some(ref c) = stream.cookies {
+        req = req.header("Cookie", c.as_str());
+    }
+    if let Some(r) = range_header {
+        req = req.header("Range", r);
+    }
+    req
+}
+
+fn parse_total_from_content_range(val: &str) -> Option<u64> {
+    let total = val.rsplit('/').next()?.trim();
+    if total == "*" {
+        return None;
+    }
+    total.parse::<u64>().ok()
+}
+
 /// Fast single-spawn URL extraction via `yt-dlp -j --no-download` (uses unpacked `yt-dlp_win` when available).
+/// Returns `(CachedStreamUrl, resolved_video_id, raw_info_json)` so any fallback can reuse `--load-info-json`.
 async fn resolve_direct_audio_url(
     ytdlp_bin: PathBuf,
     target: String,
     proxy_arg: Option<String>,
     deno_opt: Option<PathBuf>,
     auth_args: Vec<String>,
-) -> Result<(CachedStreamUrl, String), String> {
+) -> Result<(CachedStreamUrl, String, String), String> {
     let ytdlp_cache = ytdlp_persistent_cache_dir();
     let out = tokio::task::spawn_blocking(move || {
         let mut cmd = Command::new(&ytdlp_bin);
@@ -1653,24 +1714,34 @@ async fn resolve_direct_audio_url(
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_string();
-                    let user_agent = val
-                        .pointer("/http_headers/User-Agent")
+                    let mut headers = Vec::new();
+                    if let Some(map) = val.get("http_headers").and_then(Value::as_object) {
+                        for (k, v) in map {
+                            if let Some(vs) = v.as_str() {
+                                headers.push((k.clone(), vs.to_string()));
+                            }
+                        }
+                    }
+                    let cookies = val
+                        .get("cookies")
                         .and_then(Value::as_str)
-                        .map(String::from);
-                    let referer = val
-                        .pointer("/http_headers/Referer")
-                        .and_then(Value::as_str)
-                        .map(String::from);
+                        .and_then(format_cookie_header_from_ytdlp_json);
+                    let content_length = val
+                        .get("filesize")
+                        .or_else(|| val.get("filesize_approx"))
+                        .and_then(Value::as_u64);
                     return Ok((
                         CachedStreamUrl {
                             url: url.to_string(),
                             ext,
                             protocol,
-                            user_agent,
-                            referer,
+                            headers,
+                            cookies,
+                            content_length,
                             cached_at: Instant::now(),
                         },
                         vid_id,
+                        line.to_string(),
                     ));
                 }
             }
@@ -1700,8 +1771,11 @@ async fn resolve_direct_audio_url(
     Err(format!("exit={exit_str}: {detail}"))
 }
 
+const DIRECT_CHUNK_SIZE: u64 = 1_048_576; // 1 MB sequential Range requests (bypasses CDN adaptive 403/throttling)
+
 /// Zero-polling direct HTTP live streaming via Rust's warm pooled `reqwest` client into `ffmpeg stdin`.
-/// Simultaneously writes incoming bytes to `<raw_stem>.<ext>` on disk so completed tracks finalize for 0ms replays.
+/// Sends full `yt-dlp` `http_headers`, matching `Cookie`, and `Range` requests (automatically switching from
+/// `bytes=0-` to chunked 1 MB `Range: bytes=start-end` if the CDN returns 403 on unbounded requests).
 #[allow(clippy::too_many_arguments)]
 async fn start_direct_reqwest_stream(
     client: &Client,
@@ -1715,26 +1789,57 @@ async fn start_direct_reqwest_stream(
     resolve_ms: u64,
     mode_tag: &str,
 ) -> AppResult<(Arc<SharedPcmBuffer>, String)> {
-    let mut req = client.get(&stream.url).timeout(Duration::from_secs(240));
-    if let Some(ref ua) = stream.user_agent {
-        req = req.header("User-Agent", ua);
-    }
-    if let Some(ref ref_url) = stream.referer {
-        req = req.header("Referer", ref_url);
-    }
+    // Attempt 1: Full Range `bytes=0-` (single persistent HTTP connection)
+    let full_req = apply_stream_headers(
+        client.get(&stream.url).timeout(Duration::from_secs(240)),
+        stream,
+        Some("bytes=0-"),
+    );
+    let mut chunked_mode = false;
+    let first_resp = match tokio::time::timeout(Duration::from_secs(10), full_req.send()).await {
+        Ok(Ok(r)) if r.status().is_success() => r,
+        Ok(Ok(r)) if r.status().as_u16() == 403 => {
+            // Attempt 2: Chunked 1 MB Range `bytes=0-1048575` (same URL, zero re-extraction!)
+            chunked_mode = true;
+            let end0 = DIRECT_CHUNK_SIZE - 1;
+            let range_str = format!("bytes=0-{end0}");
+            let chunk_req = apply_stream_headers(
+                client.get(&stream.url).timeout(Duration::from_secs(60)),
+                stream,
+                Some(&range_str),
+            );
+            let r2 = tokio::time::timeout(Duration::from_secs(10), chunk_req.send())
+                .await
+                .map_err(|_| AppError::Spotify("Direct CDN chunked request timed out".to_string()))?
+                .map_err(|e| AppError::Spotify(format!("Direct CDN chunked error: {e}")))?;
+            if !r2.status().is_success() {
+                let hdr_names: Vec<&str> = stream.headers.iter().map(|(k, _)| k.as_str()).collect();
+                return Err(AppError::Spotify(format!(
+                    "Direct CDN returned HTTP {} (full=403, chunked={}, has_cookie={}, hdrs={hdr_names:?})",
+                    r2.status().as_u16(),
+                    r2.status().as_u16(),
+                    stream.cookies.is_some()
+                )));
+            }
+            r2
+        }
+        Ok(Ok(r)) => {
+            return Err(AppError::Spotify(format!(
+                "Direct CDN returned HTTP {}",
+                r.status().as_u16()
+            )));
+        }
+        Ok(Err(e)) => return Err(AppError::Spotify(format!("Direct CDN error: {e}"))),
+        Err(_) => return Err(AppError::Spotify("Direct CDN connection timed out".to_string())),
+    };
 
-    let mut resp = tokio::time::timeout(Duration::from_secs(12), req.send())
-        .await
-        .map_err(|_| AppError::Spotify("Direct CDN connection timed out".to_string()))?
-        .map_err(|e| AppError::Spotify(format!("Direct CDN error: {e}")))?;
-
-    if !resp.status().is_success() {
-        return Err(AppError::Spotify(format!(
-            "Direct CDN returned HTTP {}",
-            resp.status().as_u16()
-        )));
-    }
     let first_byte_ms = t0.elapsed().as_millis() as u64;
+    let total_expected = first_resp
+        .headers()
+        .get("content-range")
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_total_from_content_range)
+        .or(stream.content_length);
 
     let raw_path = cache_dir.join(format!("{raw_stem}.{}", stream.ext));
     let mut cache_file = File::create(&raw_path).ok();
@@ -1744,25 +1849,63 @@ async fn start_direct_reqwest_stream(
         spawn_ffmpeg_pcm_decoder(ffmpeg_bin, Arc::clone(&err_log))?;
     let pcm_buf = SharedPcmBuffer::new(vec![ff_child]);
 
-    // Pump HTTP chunks directly into FFmpeg stdin + simultaneous disk cache file
     let buf_pump = Arc::clone(&pcm_buf);
     let err_pump = Arc::clone(&err_log);
+    let client_owned = client.clone();
+    let stream_owned = stream.clone();
     tokio::spawn(async move {
+        let mut resp = first_resp;
+        let mut downloaded: u64 = 0;
         let mut completed_cleanly = true;
-        while let Ok(Some(chunk)) = resp.chunk().await {
-            if buf_pump.is_aborted() {
-                completed_cleanly = false;
+
+        'outer: loop {
+            while let Ok(Some(chunk)) = resp.chunk().await {
+                if buf_pump.is_aborted() {
+                    completed_cleanly = false;
+                    break 'outer;
+                }
+                downloaded += chunk.len() as u64;
+                if let Some(ref mut f) = cache_file {
+                    let _ = f.write_all(&chunk);
+                }
+                if ff_stdin.write_all(&chunk).is_err() {
+                    completed_cleanly = false;
+                    break 'outer;
+                }
+                let _ = ff_stdin.flush();
+            }
+
+            if !chunked_mode {
                 break;
             }
-            if let Some(ref mut f) = cache_file {
-                let _ = f.write_all(&chunk);
+            if let Some(total) = total_expected {
+                if downloaded >= total {
+                    break;
+                }
             }
-            if ff_stdin.write_all(&chunk).is_err() {
-                completed_cleanly = false;
-                break;
+            let end = total_expected
+                .map(|t| (downloaded + DIRECT_CHUNK_SIZE - 1).min(t.saturating_sub(1)))
+                .unwrap_or(downloaded + DIRECT_CHUNK_SIZE - 1);
+            let range_str = format!("bytes={downloaded}-{end}");
+            let next_req = apply_stream_headers(
+                client_owned
+                    .get(&stream_owned.url)
+                    .timeout(Duration::from_secs(45)),
+                &stream_owned,
+                Some(&range_str),
+            );
+            match next_req.send().await {
+                Ok(r) if r.status().as_u16() == 416 => break,
+                Ok(r) if r.status().is_success() => {
+                    resp = r;
+                }
+                _ => {
+                    completed_cleanly = false;
+                    break;
+                }
             }
-            let _ = ff_stdin.flush();
         }
+
         if !completed_cleanly {
             if let Ok(mut g) = err_pump.lock() {
                 g.push("direct HTTP stream interrupted".to_string());
@@ -1800,10 +1943,11 @@ async fn start_direct_reqwest_stream(
     }
 
     let first_pcm_ms = t0.elapsed().as_millis() as u64;
+    let range_tag = if chunked_mode { "Chunked" } else { "Range" };
     Ok((
         pcm_buf,
         format!(
-            "Live Stream · {mode_tag} [resolve={resolve_ms}ms, cdn={first_byte_ms}ms, pcm={first_pcm_ms}ms] · {}",
+            "Live Stream · {mode_tag}+{range_tag} [resolve={resolve_ms}ms, cdn={first_byte_ms}ms, pcm={first_pcm_ms}ms] · {}",
             track.name
         ),
     ))
@@ -1811,8 +1955,9 @@ async fn start_direct_reqwest_stream(
 
 /// Real-time streaming engine with two tiers over the single `yt-dlp + deno + ffmpeg` stack:
 /// 1. Fast Path: Check 4-hour in-memory URL cache (0ms!) or extract direct audio URL via unpacked `yt-dlp_win`,
-///    then stream straight over Rust's pooled `reqwest` client into `ffmpeg` (zero disk polling!).
-/// 2. Fallback: If HLS/m3u8 or CDN blocks direct HTTP, stream via `yt-dlp` growing file with full stdout/stderr/exit_code logging.
+///    then stream straight over Rust's pooled `reqwest` client with full headers, cookies, and Range requests (zero 12s sleep!).
+/// 2. Fallback: If HLS/m3u8 or CDN blocks direct HTTP, reuse the extracted `.info.json` via `--load-info-json`
+///    so `yt-dlp` NEVER runs a second extraction pass!
 pub async fn start_live_ytdlp_stream(
     client: &Client,
     track: &SpotifyTrack,
@@ -1882,6 +2027,7 @@ pub async fn start_live_ytdlp_stream(
     }
 
     // Fast Path 1B: Extract direct audio URL once via `yt-dlp -j` and stream directly via Rust `reqwest`
+    let mut saved_info_json: Option<PathBuf> = None;
     match resolve_direct_audio_url(
         ytdlp_bin.clone(),
         target.clone(),
@@ -1891,7 +2037,7 @@ pub async fn start_live_ytdlp_stream(
     )
     .await
     {
-        Ok((stream, resolved_vid)) => {
+        Ok((stream, resolved_vid, raw_json)) => {
             let resolve_ms = t0.elapsed().as_millis() as u64;
             let cache_key = if is_valid_youtube_video_id(yt_source_id) {
                 yt_source_id
@@ -1899,7 +2045,6 @@ pub async fn start_live_ytdlp_stream(
                 &resolved_vid
             };
             if !stream.protocol.contains("m3u8") {
-                url_cache_put(cache_key, stream.clone());
                 match start_direct_reqwest_stream(
                     client,
                     &stream,
@@ -1914,19 +2059,26 @@ pub async fn start_live_ytdlp_stream(
                 )
                 .await
                 {
-                    Ok(ok) => return Ok(ok),
+                    Ok(ok) => {
+                        // Only cache verified working URLs that returned HTTP 200/206!
+                        url_cache_put(cache_key, stream);
+                        return Ok(ok);
+                    }
                     Err(e) => {
-                        url_cache_remove(cache_key);
                         append_diag_log(&format!(
-                            "direct HTTP stream failed ({target}, resolve={resolve_ms}ms), falling back to yt-dlp file tail: {e}"
+                            "direct HTTP stream failed ({target}, resolve={resolve_ms}ms), reusing info.json for yt-dlp fallback: {e}"
                         ));
                     }
                 }
             } else {
                 append_diag_log(&format!(
-                    "HLS stream detected ({target}, protocol={}), using yt-dlp file tail",
+                    "HLS stream detected ({target}, protocol={}), reusing info.json for yt-dlp fallback",
                     stream.protocol
                 ));
+            }
+            let info_path = cache_dir.join(format!("{raw_stem}.info.json"));
+            if std::fs::write(&info_path, raw_json.as_bytes()).is_ok() {
+                saved_info_json = Some(info_path);
             }
         }
         Err(e) => {
@@ -1937,7 +2089,7 @@ pub async fn start_live_ytdlp_stream(
         }
     }
 
-    // Fallback Path 2: Growing-file `yt-dlp` tail streamer with full stdout/stderr/exit_code logging
+    // Fallback Path 2: Growing-file `yt-dlp` tail streamer (reusing `--load-info-json` so we never extract twice!)
     let ytdlp_cache = ytdlp_persistent_cache_dir();
     let out_tmpl = cache_dir
         .join(format!("{raw_stem}.%(ext)s"))
@@ -1991,7 +2143,11 @@ pub async fn start_live_ytdlp_stream(
     for arg in &auth_args {
         yt_cmd.arg(arg);
     }
-    yt_cmd.arg(&target);
+    if let Some(ref info_path) = saved_info_json {
+        yt_cmd.arg("--load-info-json").arg(info_path);
+    } else {
+        yt_cmd.arg(&target);
+    }
     yt_cmd.stdin(Stdio::null());
     yt_cmd.stdout(Stdio::piped());
     yt_cmd.stderr(Stdio::piped());
@@ -2636,6 +2792,7 @@ mod tests {
         let stem = "track123_raw_t1";
         std::fs::write(tmp.join(format!("{stem}.m4a-Frag1")), vec![0u8; 40_000]).unwrap();
         std::fs::write(tmp.join(format!("{stem}.m4a.ytdl")), b"{}").unwrap();
+        std::fs::write(tmp.join(format!("{stem}.info.json")), vec![b'{'; 30_000]).unwrap();
         assert!(find_growing_stream_file(&tmp, stem).is_none());
 
         std::fs::write(tmp.join(format!("{stem}.m4a")), vec![1u8; 30_000]).unwrap();
@@ -2656,6 +2813,16 @@ mod tests {
         assert!(!is_blocked_container(b"\x00\x00\x00\x20ftypM4A \x00\x00\x00\x00"));
         assert!(!is_blocked_container(b"ID3\x03\x00\x00\x00\x00\x00\x00\x00\x00"));
 
+        assert_eq!(
+            parse_total_from_content_range("bytes 0-1048575/3456789"),
+            Some(3456789)
+        );
+        assert_eq!(parse_total_from_content_range("bytes 0-100/*"), None);
+        assert_eq!(
+            format_cookie_header_from_ytdlp_json("SID=abc; HSID=xyz"),
+            Some("SID=abc; HSID=xyz".to_string())
+        );
+
         let vid = "fHI8X4OXluQ";
         url_cache_put(
             vid,
@@ -2663,8 +2830,9 @@ mod tests {
                 url: "https://example.com/audio.webm".to_string(),
                 ext: "webm".to_string(),
                 protocol: "https".to_string(),
-                user_agent: None,
-                referer: None,
+                headers: vec![("User-Agent".to_string(), "test".to_string())],
+                cookies: None,
+                content_length: Some(3_000_000),
                 cached_at: Instant::now(),
             },
         );
