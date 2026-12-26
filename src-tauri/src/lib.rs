@@ -255,6 +255,10 @@ pub fn run() {
             commands::repair_audio_tools,
             commands::export_diagnostic_report,
             commands::spotify_get_cached_home,
+            commands::spotify_get_home_meta,
+            commands::spotify_dismiss_home_card,
+            commands::spotify_hide_home_shelf,
+            commands::spotify_reset_home_prefs,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Redpotify");

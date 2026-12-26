@@ -54,6 +54,10 @@
     spotifyAuthStatus,
     spotifyGetHome,
     spotifyGetCachedHome,
+    spotifyGetHomeMeta,
+    spotifyDismissHomeCard,
+    spotifyHideHomeShelf,
+    spotifyResetHomePrefs,
     spotifyGetLikedSongs,
     spotifyGetPlaylists,
     spotifyGetPlaylistTracks,
@@ -97,6 +101,8 @@
   let homeSections: HomeSection[] = $state([]);
   let homeLoading = $state(false);
   let homeError = $state('');
+  let homeUpdatedAt: string | null = $state(null);
+  let homeHiddenCount = $state(0);
 
   let playlists: SpotifyPlaylist[] = $state([]);
   let activePlaylist: SpotifyPlaylist | null = $state(null);
@@ -144,6 +150,12 @@
     navHistory = [...navHistory.slice(0, navPos + 1), tab];
     navPos = navHistory.length - 1;
     activeTab = tab;
+    if (tab === 'home' && auth.logged_in && !homeLoading) {
+      const ts = homeUpdatedAt ? Date.parse(homeUpdatedAt) : 0;
+      if (!ts || Date.now() - ts > 30 * 60 * 1000) {
+        syncSpotifyHomeAndPlaylists(false);
+      }
+    }
   }
 
   function goBack() {
@@ -324,12 +336,23 @@
     }
   }
 
-  async function syncSpotifyHomeAndPlaylists() {
+  async function refreshHomeMeta() {
+    try {
+      const meta = await spotifyGetHomeMeta();
+      homeUpdatedAt = meta.updated_at;
+      homeHiddenCount = meta.prefs.dismissed_cards.length + meta.prefs.hidden_shelves.length;
+    } catch {
+      // ignore meta read error
+    }
+  }
+
+  async function syncSpotifyHomeAndPlaylists(shuffle = false) {
     try {
       const cached = await spotifyGetCachedHome();
       if (cached.length > 0 && homeSections.length === 0) {
         homeSections = cached;
       }
+      await refreshHomeMeta();
     } catch {
       // ignore cache read error
     }
@@ -345,16 +368,19 @@
 
       let sections: HomeSection[] = [];
       try {
-        sections = await spotifyGetHome();
+        sections = await spotifyGetHome(shuffle);
       } catch (err) {
         if (!homeError) homeError = String(err);
       }
 
       if (playlists.length > 0 && !sections.some((s) => s.title === 'Your Playlists')) {
         sections = [
+          ...sections,
           {
             title: 'Your Playlists',
-            items: playlists.slice(0, 8).map((p) => ({
+            eyebrow: 'From your library',
+            category: 'playlists',
+            items: playlists.slice(0, 12).map((p) => ({
               id: p.id,
               kind: 'playlist',
               title: p.name,
@@ -362,13 +388,82 @@
               cover_url: p.cover_url,
             })),
           },
-          ...sections,
         ];
       }
       homeSections = sections;
+      await refreshHomeMeta();
+      if (shuffle) {
+        showToast('Home feed shuffled with fresh picks');
+      }
     } finally {
       homeLoading = false;
     }
+  }
+
+  async function handleDismissHomeCard(cardKey: string) {
+    try {
+      const prefs = await spotifyDismissHomeCard(cardKey);
+      homeHiddenCount = prefs.dismissed_cards.length + prefs.hidden_shelves.length;
+      homeSections = homeSections
+        .map((sec) => ({
+          ...sec,
+          items: sec.items.filter((c) => `${c.kind}:${c.id}` !== cardKey),
+        }))
+        .filter((sec) => sec.items.length > 0);
+      showToast('Removed from Home');
+    } catch {
+      // ignore
+    }
+  }
+
+  async function handleHideHomeShelf(title: string) {
+    try {
+      const prefs = await spotifyHideHomeShelf(title);
+      homeHiddenCount = prefs.dismissed_cards.length + prefs.hidden_shelves.length;
+      homeSections = homeSections.filter(
+        (sec) => sec.title.trim().toLowerCase() !== title.trim().toLowerCase(),
+      );
+      showToast(`Hidden "${title}"`);
+    } catch {
+      // ignore
+    }
+  }
+
+  async function handleRestoreHomeHidden() {
+    try {
+      await spotifyResetHomePrefs();
+      homeHiddenCount = 0;
+      const cached = await spotifyGetCachedHome();
+      if (cached.length > 0) {
+        homeSections = cached;
+      }
+      showToast('Restored hidden Home items');
+    } catch {
+      // ignore
+    }
+  }
+
+  function homeCardToTrack(c: HomeCard): SpotifyTrack {
+    return {
+      id: c.id,
+      name: c.title,
+      artists: c.subtitle
+        ? c.subtitle
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : ['Unknown'],
+      album_name: c.album_name ?? '',
+      duration_ms: c.duration_ms ?? 0,
+      cover_url: c.cover_url,
+      is_liked: false,
+    };
+  }
+
+  async function handlePlayShelf(shelf: HomeSection) {
+    const tracks = shelf.items.filter((i) => i.kind === 'track').map(homeCardToTrack);
+    if (tracks.length === 0) return;
+    await playTrack(tracks[0], tracks);
   }
 
   async function handlePlayShuffle(list: SpotifyTrack[]) {
@@ -472,27 +567,9 @@
     } else if (card.kind === 'artist') {
       await openArtistCard(card);
     } else {
-      const targetTrack: SpotifyTrack = {
-        id: card.id,
-        name: card.title,
-        artists: card.subtitle ? card.subtitle.split(',').map((s) => s.trim()).filter(Boolean) : ['Unknown'],
-        album_name: '',
-        duration_ms: 0,
-        cover_url: card.cover_url,
-        is_liked: false,
-      };
+      const targetTrack = homeCardToTrack(card);
       const contextTracks: SpotifyTrack[] | undefined = shelfItems
-        ? shelfItems
-            .filter((i) => i.kind === 'track')
-            .map((i) => ({
-              id: i.id,
-              name: i.title,
-              artists: i.subtitle ? i.subtitle.split(',').map((s) => s.trim()).filter(Boolean) : ['Unknown'],
-              album_name: '',
-              duration_ms: 0,
-              cover_url: i.cover_url,
-              is_liked: false,
-            }))
+        ? shelfItems.filter((i) => i.kind === 'track').map(homeCardToTrack)
         : undefined;
       await playTrack(targetTrack, contextTracks && contextTracks.length > 1 ? contextTracks : undefined);
     }
@@ -830,7 +907,13 @@
           isPlaying={playback.is_playing}
           loading={homeLoading}
           error={homeError}
-          onRefresh={syncSpotifyHomeAndPlaylists}
+          updatedAt={homeUpdatedAt}
+          hiddenCount={homeHiddenCount}
+          onRefresh={(shuffle) => syncSpotifyHomeAndPlaylists(Boolean(shuffle))}
+          onDismissCard={handleDismissHomeCard}
+          onHideShelf={handleHideHomeShelf}
+          onRestoreHidden={handleRestoreHomeHidden}
+          onPlayShelf={handlePlayShelf}
           onOpenLogin={() => (loginModalOpen = true)}
           onOpenLiked={openLikedSongs}
           onTogglePlay={async () => {

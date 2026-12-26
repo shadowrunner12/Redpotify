@@ -46,12 +46,65 @@ pub struct HomeCard {
     pub title: String,
     pub subtitle: String,
     pub cover_url: Option<String>,
+    #[serde(default)]
+    pub badge: Option<String>,
+    #[serde(default)]
+    pub album_name: Option<String>,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HomeSection {
     pub title: String,
+    #[serde(default)]
+    pub eyebrow: Option<String>,
+    #[serde(default)]
+    pub category: Option<String>,
     pub items: Vec<HomeCard>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpotifyAlbum {
+    pub id: String,
+    pub name: String,
+    pub artist: String,
+    pub release_date: String,
+    pub cover_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpotifyArtist {
+    pub id: String,
+    pub name: String,
+    pub cover_url: Option<String>,
+    pub genres: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct HomePrefs {
+    #[serde(default)]
+    pub dismissed_cards: Vec<String>,
+    #[serde(default)]
+    pub hidden_shelves: Vec<String>,
+    #[serde(default)]
+    pub shuffle_seed: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HomeMeta {
+    pub updated_at: Option<String>,
+    pub prefs: HomePrefs,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct HomeContext {
+    pub display_name: Option<String>,
+    pub market: String,
+    pub local_recent_tracks: Vec<SpotifyTrack>,
+    pub local_top_artists: Vec<String>,
+    pub rotation_seed: u64,
+    pub local_hour: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

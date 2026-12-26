@@ -2,7 +2,7 @@ use crate::config::AppSettings;
 use crate::downloads::OfflineDownload;
 use crate::error::AppResult;
 use crate::lyrics::LyricsData;
-use crate::spotify::models::{HomeSection, SpotifySession, SpotifyTrack};
+use crate::spotify::models::{HomePrefs, HomeSection, SpotifySession, SpotifyTrack};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -144,6 +144,10 @@ impl Database {
         );
         let _ = conn.execute(
             "ALTER TABLE offline_downloads ADD COLUMN cover_url TEXT",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE recently_played ADD COLUMN play_count INTEGER NOT NULL DEFAULT 1",
             [],
         );
         Ok(())
@@ -513,9 +517,12 @@ impl Database {
         let payload = serde_json::to_string(track)?;
         let now = chrono::Utc::now().to_rfc3339();
         conn.execute(
-            "INSERT INTO recently_played (spotify_id, payload_json, played_at)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(spotify_id) DO UPDATE SET payload_json = excluded.payload_json, played_at = excluded.played_at",
+            "INSERT INTO recently_played (spotify_id, payload_json, played_at, play_count)
+             VALUES (?1, ?2, ?3, 1)
+             ON CONFLICT(spotify_id) DO UPDATE SET
+               payload_json = excluded.payload_json,
+               played_at = excluded.played_at,
+               play_count = recently_played.play_count + 1",
             params![track.id, payload, now],
         )?;
         Ok(())
@@ -536,6 +543,42 @@ impl Database {
             .collect()
     }
 
+    /// Aggregates user's top local artists weighted by play_count and recency.
+    pub fn get_top_local_artists(&self, limit: usize) -> Vec<String> {
+        let conn = self.conn.lock().expect("db lock poisoned");
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT payload_json, COALESCE(play_count, 1) FROM recently_played ORDER BY played_at DESC LIMIT 80",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(1) as f64))
+        }) else {
+            return Vec::new();
+        };
+        let mut scores: std::collections::HashMap<String, (String, f64)> =
+            std::collections::HashMap::new();
+        for (idx, row) in rows.flatten().enumerate() {
+            if let Ok(track) = serde_json::from_str::<SpotifyTrack>(&row.0) {
+                let recency_bonus = 1.0 + (40usize.saturating_sub(idx) as f64 / 40.0);
+                for artist in track.artists {
+                    let clean = artist.trim();
+                    if clean.is_empty() || clean.eq_ignore_ascii_case("unknown") {
+                        continue;
+                    }
+                    let key = clean.to_lowercase();
+                    scores
+                        .entry(key)
+                        .and_modify(|e| e.1 += row.1 * recency_bonus)
+                        .or_insert_with(|| (clean.to_string(), row.1 * recency_bonus));
+                }
+            }
+        }
+        let mut ranked: Vec<(String, f64)> = scores.into_values().collect();
+        ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        ranked.into_iter().take(limit).map(|(name, _)| name).collect()
+    }
+
     pub fn save_cached_home(&self, sections: &[HomeSection]) -> AppResult<()> {
         let conn = self.conn.lock().expect("db lock poisoned");
         let json = serde_json::to_string(sections)?;
@@ -550,18 +593,55 @@ impl Database {
     }
 
     pub fn load_cached_home(&self) -> Vec<HomeSection> {
+        self.load_cached_home_with_ts().0
+    }
+
+    pub fn load_cached_home_with_ts(&self) -> (Vec<HomeSection>, Option<String>) {
+        let conn = self.conn.lock().expect("db lock poisoned");
+        let row: Option<(String, String)> = conn
+            .query_row(
+                "SELECT value, updated_at FROM kv_settings WHERE key = 'cached_home_sections'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        match row {
+            Some((raw, updated_at)) => (
+                serde_json::from_str::<Vec<HomeSection>>(&raw).unwrap_or_default(),
+                Some(updated_at),
+            ),
+            None => (Vec::new(), None),
+        }
+    }
+
+    pub fn load_home_prefs(&self) -> HomePrefs {
         let conn = self.conn.lock().expect("db lock poisoned");
         let raw: Option<String> = conn
             .query_row(
-                "SELECT value FROM kv_settings WHERE key = 'cached_home_sections'",
+                "SELECT value FROM kv_settings WHERE key = 'home_prefs'",
                 [],
                 |r| r.get(0),
             )
             .optional()
             .ok()
             .flatten();
-        raw.and_then(|s| serde_json::from_str::<Vec<HomeSection>>(&s).ok())
+        raw.and_then(|s| serde_json::from_str::<HomePrefs>(&s).ok())
             .unwrap_or_default()
+    }
+
+    pub fn save_home_prefs(&self, prefs: &HomePrefs) -> AppResult<()> {
+        let conn = self.conn.lock().expect("db lock poisoned");
+        let json = serde_json::to_string(prefs)?;
+        let now = chrono::Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO kv_settings (key, value, updated_at)
+             VALUES ('home_prefs', ?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            params![json, now],
+        )?;
+        Ok(())
     }
 
 }

@@ -19,8 +19,8 @@ use crate::spotify::client::{
     fetch_user_playlists, search_catalog, toggle_like_track,
 };
 use crate::spotify::models::{
-    HomeCard, HomeSection, SearchResults, SpotifyAuthStatus, SpotifyPlaylist, SpotifySession,
-    SpotifyTrack,
+    HomeCard, HomeContext, HomeMeta, HomePrefs, HomeSection, SearchResults, SpotifyAuthStatus,
+    SpotifyPlaylist, SpotifySession, SpotifyTrack,
 };
 use crate::updater::{check_github_release, download_installer, UpdateInfo};
 use crate::AppState;
@@ -523,12 +523,14 @@ pub fn spotify_logout(state: State<'_, AppState>) -> AppResult<()> {
 }
 
 fn build_recently_played_shelf(state: &AppState) -> Option<HomeSection> {
-    let recent = state.db.get_recently_played(12);
+    let recent = state.db.get_recently_played(14);
     if recent.is_empty() {
         return None;
     }
     Some(HomeSection {
-        title: "Recently Played".to_string(),
+        title: "Jump back in".to_string(),
+        eyebrow: Some("Pick up where you left off".to_string()),
+        category: Some("music".to_string()),
         items: recent
             .into_iter()
             .map(|t| HomeCard {
@@ -537,25 +539,137 @@ fn build_recently_played_shelf(state: &AppState) -> Option<HomeSection> {
                 title: t.name,
                 subtitle: t.artists.join(", "),
                 cover_url: t.cover_url,
+                badge: None,
+                album_name: if t.album_name.is_empty() {
+                    None
+                } else {
+                    Some(t.album_name)
+                },
+                duration_ms: if t.duration_ms > 0 {
+                    Some(t.duration_ms)
+                } else {
+                    None
+                },
             })
             .collect(),
     })
 }
 
-#[tauri::command]
-pub fn spotify_get_cached_home(state: State<'_, AppState>) -> Vec<HomeSection> {
-    let mut sections = state.db.load_cached_home();
-    if let Some(recent_shelf) = build_recently_played_shelf(&state) {
-        sections.retain(|s| s.title != "Recently Played");
-        sections.insert(0, recent_shelf);
+fn apply_home_prefs_filter(sections: Vec<HomeSection>, prefs: &HomePrefs) -> Vec<HomeSection> {
+    if prefs.dismissed_cards.is_empty() && prefs.hidden_shelves.is_empty() {
+        return sections;
     }
+    let dismissed: std::collections::HashSet<&str> =
+        prefs.dismissed_cards.iter().map(String::as_str).collect();
+    let hidden: std::collections::HashSet<String> = prefs
+        .hidden_shelves
+        .iter()
+        .map(|s| s.trim().to_lowercase())
+        .collect();
     sections
+        .into_iter()
+        .filter(|sec| !hidden.contains(&sec.title.trim().to_lowercase()))
+        .map(|mut sec| {
+            sec.items.retain(|card| {
+                let key = format!("{}:{}", card.kind, card.id);
+                !dismissed.contains(key.as_str())
+            });
+            sec
+        })
+        .filter(|sec| !sec.items.is_empty())
+        .collect()
+}
+
+fn compute_home_rotation_seed(shuffle_seed: u64) -> (u64, u32) {
+    use chrono::Timelike;
+    use chrono::Datelike;
+    let now = chrono::Local::now();
+    let day = now.ordinal() as u64;
+    let hour = now.hour();
+    let slot = (hour / 4) as u64;
+    (day.wrapping_mul(6).wrapping_add(slot).wrapping_add(shuffle_seed), hour)
 }
 
 #[tauri::command]
-pub async fn spotify_get_home(state: State<'_, AppState>) -> AppResult<Vec<HomeSection>> {
+pub fn spotify_get_home_meta(state: State<'_, AppState>) -> HomeMeta {
+    let (_, updated_at) = state.db.load_cached_home_with_ts();
+    let prefs = state.db.load_home_prefs();
+    HomeMeta { updated_at, prefs }
+}
+
+#[tauri::command]
+pub fn spotify_dismiss_home_card(state: State<'_, AppState>, card_key: String) -> AppResult<HomePrefs> {
+    let mut prefs = state.db.load_home_prefs();
+    if !card_key.trim().is_empty() && !prefs.dismissed_cards.contains(&card_key) {
+        prefs.dismissed_cards.push(card_key);
+        if prefs.dismissed_cards.len() > 200 {
+            prefs.dismissed_cards.remove(0);
+        }
+        state.db.save_home_prefs(&prefs)?;
+    }
+    Ok(prefs)
+}
+
+#[tauri::command]
+pub fn spotify_hide_home_shelf(state: State<'_, AppState>, title: String) -> AppResult<HomePrefs> {
+    let mut prefs = state.db.load_home_prefs();
+    let clean = title.trim().to_string();
+    if !clean.is_empty() && !prefs.hidden_shelves.iter().any(|s| s.eq_ignore_ascii_case(&clean)) {
+        prefs.hidden_shelves.push(clean);
+        state.db.save_home_prefs(&prefs)?;
+    }
+    Ok(prefs)
+}
+
+#[tauri::command]
+pub fn spotify_reset_home_prefs(state: State<'_, AppState>) -> AppResult<HomePrefs> {
+    let mut prefs = state.db.load_home_prefs();
+    prefs.dismissed_cards.clear();
+    prefs.hidden_shelves.clear();
+    state.db.save_home_prefs(&prefs)?;
+    Ok(prefs)
+}
+
+#[tauri::command]
+pub fn spotify_get_cached_home(state: State<'_, AppState>) -> Vec<HomeSection> {
+    let prefs = state.db.load_home_prefs();
+    let mut sections = state.db.load_cached_home();
+    if let Some(recent_shelf) = build_recently_played_shelf(&state) {
+        sections.retain(|s| s.title != "Recently Played" && s.title != "Jump back in");
+        sections.insert(0, recent_shelf);
+    }
+    apply_home_prefs_filter(sections, &prefs)
+}
+
+#[tauri::command]
+pub async fn spotify_get_home(
+    state: State<'_, AppState>,
+    shuffle: Option<bool>,
+) -> AppResult<Vec<HomeSection>> {
     let (client, session, settings) = ensure_valid_session(&state).await?;
-    let mut sections = match fetch_home_feed(&client, &session.access_token, &settings.spotify_endpoints).await {
+    let mut prefs = state.db.load_home_prefs();
+    if shuffle.unwrap_or(false) {
+        prefs.shuffle_seed = prefs.shuffle_seed.wrapping_add(1);
+        let _ = state.db.save_home_prefs(&prefs);
+    }
+    let (rotation_seed, local_hour) = compute_home_rotation_seed(prefs.shuffle_seed);
+    let ctx = HomeContext {
+        display_name: session.display_name.clone(),
+        market: settings.spotify_endpoints.market.clone(),
+        local_recent_tracks: state.db.get_recently_played(20),
+        local_top_artists: state.db.get_top_local_artists(10),
+        rotation_seed,
+        local_hour,
+    };
+
+    let mut sections = match fetch_home_feed(
+        &client,
+        &session.access_token,
+        &settings.spotify_endpoints,
+        &ctx,
+    )
+    .await
+    {
         Ok(live) if !live.is_empty() => {
             let _ = state.db.save_cached_home(&live);
             live
@@ -569,11 +683,14 @@ pub async fn spotify_get_home(state: State<'_, AppState>) -> AppResult<Vec<HomeS
             cached
         }
     };
-    if let Some(recent_shelf) = build_recently_played_shelf(&state) {
-        sections.retain(|s| s.title != "Recently Played");
-        sections.insert(0, recent_shelf);
+
+    if !sections.iter().any(|s| s.title == "Jump back in") {
+        if let Some(recent_shelf) = build_recently_played_shelf(&state) {
+            sections.retain(|s| s.title != "Recently Played");
+            sections.insert(0, recent_shelf);
+        }
     }
-    Ok(sections)
+    Ok(apply_home_prefs_filter(sections, &prefs))
 }
 
 #[tauri::command]

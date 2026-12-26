@@ -3,6 +3,8 @@ import type {
   AppInfo,
   AppSettings,
   CacheStats,
+  HomeMeta,
+  HomePrefs,
   HomeSection,
   ProxyTestResult,
   SearchResults,
@@ -114,9 +116,9 @@ export async function spotifyLogout(): Promise<void> {
   return invoke<void>('spotify_logout');
 }
 
-export async function spotifyGetHome(): Promise<HomeSection[]> {
+export async function spotifyGetHome(shuffle = false): Promise<HomeSection[]> {
   if (!isTauriRuntime()) return [];
-  return invoke<HomeSection[]>('spotify_get_home');
+  return invoke<HomeSection[]>('spotify_get_home', { shuffle });
 }
 
 export async function spotifyGetPlaylists(): Promise<SpotifyPlaylist[]> {
@@ -344,6 +346,28 @@ export async function diagnoseAudioEngines(): Promise<EngineDiagnostic[]> {
 export async function spotifyGetCachedHome(): Promise<HomeSection[]> {
   if (!isTauriRuntime()) return [];
   return invoke<HomeSection[]>('spotify_get_cached_home');
+}
+
+export async function spotifyGetHomeMeta(): Promise<HomeMeta> {
+  if (!isTauriRuntime()) {
+    return { updated_at: null, prefs: { dismissed_cards: [], hidden_shelves: [], shuffle_seed: 0 } };
+  }
+  return invoke<HomeMeta>('spotify_get_home_meta');
+}
+
+export async function spotifyDismissHomeCard(cardKey: string): Promise<HomePrefs> {
+  if (!isTauriRuntime()) return { dismissed_cards: [cardKey], hidden_shelves: [], shuffle_seed: 0 };
+  return invoke<HomePrefs>('spotify_dismiss_home_card', { cardKey });
+}
+
+export async function spotifyHideHomeShelf(title: string): Promise<HomePrefs> {
+  if (!isTauriRuntime()) return { dismissed_cards: [], hidden_shelves: [title], shuffle_seed: 0 };
+  return invoke<HomePrefs>('spotify_hide_home_shelf', { title });
+}
+
+export async function spotifyResetHomePrefs(): Promise<HomePrefs> {
+  if (!isTauriRuntime()) return { dismissed_cards: [], hidden_shelves: [], shuffle_seed: 0 };
+  return invoke<HomePrefs>('spotify_reset_home_prefs');
 }
 
 export async function getAudioToolsInfo(): Promise<AudioToolsStatus> {

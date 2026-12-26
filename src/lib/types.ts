@@ -87,11 +87,27 @@ export interface HomeCard {
   title: string;
   subtitle: string;
   cover_url: string | null;
+  badge?: string | null;
+  album_name?: string | null;
+  duration_ms?: number | null;
 }
 
 export interface HomeSection {
   title: string;
+  eyebrow?: string | null;
+  category?: string | null;
   items: HomeCard[];
+}
+
+export interface HomePrefs {
+  dismissed_cards: string[];
+  hidden_shelves: string[];
+  shuffle_seed: number;
+}
+
+export interface HomeMeta {
+  updated_at: string | null;
+  prefs: HomePrefs;
 }
 
 export interface SearchResults {
